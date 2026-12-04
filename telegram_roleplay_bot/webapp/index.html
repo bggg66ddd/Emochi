@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🎭 Roleplay Mini App</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ==================== ЭКРАН 1: КАТАЛОГ ПЕРСОНАЖЕЙ ==================== -->
+  <section id="screen-catalog" class="screen active">
+    <header class="topbar">
+      <div class="brand"><span class="brand-icon">🎭</span> ROLEPLAY</div>
+      <div class="user-chip" id="user-chip">…</div>
+    </header>
+
+    <div class="hero-banner">
+      <h1>Выбери героя<br>своей истории</h1>
+      <p>10 персонажей · своя персона · долгая память сюжета</p>
+    </div>
+
+    <div class="chips" id="filter-chips"></div>
+    <div class="grid" id="char-grid"></div>
+
+    <button id="btn-create" class="fab">＋ Создать героя</button>
+  </section>
+
+  <!-- ==================== ЭКРАН 2: КОНСТРУКТОР ГЕРОЯ (МОДАЛКА) ==================== -->
+  <div id="modal-create" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>🆕 Создание героя</h2>
+        <button class="icon-btn" data-close="modal-create">✕</button>
+      </div>
+      <form id="form-create" autocomplete="off">
+        <label>Имя персонажа
+          <input type="text" id="c-name" maxlength="64" placeholder="Например: Кай, принц бури" required>
+        </label>
+        <label>Фандом / вселенная
+          <input type="text" id="c-fandom" maxlength="64" placeholder="Например: Атака титанов или Свой мир">
+        </label>
+        <label>Подробный характер и манера речи <small>(системный промпт)</small>
+          <textarea id="c-prompt" rows="4" maxlength="4000" required
+            placeholder="Кто он? Какой у него характер? Как говорит? Что любит и чего боится? Чем подробнее, тем точнее бот сыграет роль."></textarea>
+        </label>
+        <label>Внешность на английском <small>(для аватарки и фото сцен)</small>
+          <textarea id="c-appearance" rows="2" maxlength="900"
+            placeholder="tall white-haired swordsman, glowing blue eyes, black coat..."></textarea>
+        </label>
+        <label>Первое приветственное сообщение <small>(необязательно)</small>
+          <textarea id="c-greeting" rows="2" maxlength="2000"
+            placeholder="*Он появляется из тени.* «Наконец-то ты пришёл…»"></textarea>
+        </label>
+        <label>Голос персонажа
+          <select id="c-voice">
+            <option value="male">🧔 Мужской</option>
+            <option value="female">👩 Женский</option>
+            <option value="deep">🐉 Глубокий</option>
+            <option value="bright">✨ Звонкий</option>
+          </select>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" data-close="modal-create">Отмена</button>
+          <button type="submit" class="btn primary" id="btn-save-char">✅ Сохранить героя</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== ЭКРАН 3: РОЛЕВОЙ ЧАТ ==================== -->
+  <section id="screen-chat" class="screen">
+    <header class="chat-header">
+      <button class="icon-btn" id="btn-back">←</button>
+      <img class="chat-avatar" id="chat-avatar" src="" alt="">
+      <div class="chat-title">
+        <div id="chat-name">…</div>
+        <div class="chat-sub" id="chat-fandom">…</div>
+      </div>
+      <div class="online-dot"></div>
+    </header>
+
+    <div class="chat-messages" id="chat-messages"></div>
+
+    <div class="actionbar">
+      <button class="action-btn" id="btn-photo" title="Фото сцены">📸<span>Фото</span></button>
+      <button class="action-btn" id="btn-regen" title="Перегенерировать">🔄<span>Заново</span></button>
+      <button class="action-btn" id="btn-voice" title="Озвучить прямую речь">🎙<span>Голос</span></button>
+      <button class="action-btn" id="btn-settings" title="Настройки">⚙️<span>Ещё</span></button>
+    </div>
+
+    <div class="inputrow">
+      <textarea id="chat-input" rows="1" placeholder="Опиши свой ход: что ты делаешь и говоришь…"></textarea>
+      <button class="send-btn" id="btn-send">➤</button>
+    </div>
+  </section>
+
+  <!-- ==================== НАСТРОЙКИ (МОДАЛКА) ==================== -->
+  <div id="modal-settings" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>⚙️ Настройки</h2>
+        <button class="icon-btn" data-close="modal-settings">✕</button>
+      </div>
+
+      <h3 class="sec-title">🧠 Модель OpenRouter</h3>
+      <select id="sel-model"></select>
+
+      <h3 class="sec-title">👤 Твоя персона ({{user}})</h3>
+      <label>Имя в ролевой
+        <input type="text" id="p-name" maxlength="64" placeholder="Как к тебе обращаться?">
+      </label>
+      <label>Внешность
+        <textarea id="p-appearance" rows="2" maxlength="500" placeholder="Как тебя видят персонажи"></textarea>
+      </label>
+      <label>Характер
+        <textarea id="p-personality" rows="2" maxlength="500" placeholder="Какой ты в ролевой"></textarea>
+      </label>
+      <button class="btn ghost wide" id="btn-save-persona">💾 Сохранить персону</button>
+
+      <h3 class="sec-title sec-danger">🗑 Опасная зона</h3>
+      <button class="btn danger wide" id="btn-reset">Сбросить чат и летопись</button>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

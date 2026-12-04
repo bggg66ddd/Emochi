@@ -1,0 +1,296 @@
+"""Слой доступа к данным: aiosqlite, файл database.db.
+
+Таблицы:
+- characters    — карточки персонажей (стартовые + созданные пользователями);
+- messages      — история ролевых диалогов (пара user_id + character_id);
+- dialogs       — сюжетная летопись (summary) для пары user_id + character_id;
+- personas      — «кто я в ролевой» (/persona): имя, внешность, характер;
+- user_settings — активный персонаж, модель LLM, авто-озвучка.
+
+Все функции асинхронные. Используется одно постоянное соединение —
+aiosqlite сериализует операции внутри себя, поэтому фоновые задачи
+(сжатие летописи) безопасно работают параллельно с ответами бота.
+"""
+import aiosqlite
+
+from config import DB_PATH
+
+_db: aiosqlite.Connection = None  # type: ignore[assignment]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS characters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    fandom TEXT NOT NULL,
+    system_prompt TEXT NOT NULL,
+    appearance_prompt TEXT NOT NULL DEFAULT '',
+    greeting TEXT NOT NULL DEFAULT '',
+    voice TEXT NOT NULL DEFAULT 'ru-RU-DmitryNeural',
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    role TEXT NOT NULL,               -- 'user' | 'assistant'
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages (user_id, character_id, id);
+
+CREATE TABLE IF NOT EXISTS dialogs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, character_id)
+);
+
+CREATE TABLE IF NOT EXISTS personas (
+    user_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    appearance TEXT NOT NULL DEFAULT '',
+    personality TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id INTEGER PRIMARY KEY,
+    current_character_id INTEGER,
+    model TEXT,                        -- NULL → берётся LLM_MODEL из .env
+    voice_enabled INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+async def init_db() -> None:
+    global _db
+    _db = await aiosqlite.connect(DB_PATH)
+    _db.row_factory = aiosqlite.Row
+    await _db.execute("PRAGMA journal_mode=WAL")
+    await _db.executescript(SCHEMA)
+    await _db.commit()
+
+
+async def close_db() -> None:
+    if _db is not None:
+        await _db.close()
+
+
+# ------------------------------------------------------------------ низкоуровневые помощники
+
+async def _fetchall(query: str, params: tuple = ()) -> list:
+    cur = await _db.execute(query, params)
+    rows = await cur.fetchall()
+    await cur.close()
+    return rows
+
+
+async def _fetchone(query: str, params: tuple = ()):
+    cur = await _db.execute(query, params)
+    row = await cur.fetchone()
+    await cur.close()
+    return row
+
+
+async def _execute(query: str, params: tuple = ()) -> int:
+    cur = await _db.execute(query, params)
+    await _db.commit()
+    return cur.lastrowid
+
+
+# ------------------------------------------------------------------ персонажи
+
+async def characters_count() -> int:
+    row = await _fetchone("SELECT COUNT(*) AS c FROM characters")
+    return row["c"]
+
+
+async def add_character(
+    name: str,
+    fandom: str,
+    system_prompt: str,
+    appearance_prompt: str = "",
+    greeting: str = "",
+    voice: str = "ru-RU-DmitryNeural",
+    is_custom: bool = False,
+    created_by: int = None,
+) -> int:
+    return await _execute(
+        "INSERT INTO characters (name, fandom, system_prompt, appearance_prompt,"
+        " greeting, voice, is_custom, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (name, fandom, system_prompt, appearance_prompt, greeting, voice,
+         int(is_custom), created_by),
+    )
+
+
+async def get_character(character_id: int):
+    return await _fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
+
+
+async def list_characters(fandom: str = None, mine_for: int = None) -> list:
+    """Персонажи для меню /heroes: все / по фандому / только свои."""
+    if mine_for is not None:
+        return await _fetchall(
+            "SELECT * FROM characters WHERE is_custom = 1 AND created_by = ?"
+            " ORDER BY id DESC", (mine_for,)
+        )
+    if fandom:
+        return await _fetchall(
+            "SELECT * FROM characters WHERE fandom = ? ORDER BY is_custom, name",
+            (fandom,),
+        )
+    return await _fetchall("SELECT * FROM characters ORDER BY is_custom, name")
+
+
+async def get_fandoms() -> list:
+    rows = await _fetchall("SELECT DISTINCT fandom FROM characters ORDER BY fandom")
+    return [r["fandom"] for r in rows]
+
+
+# ------------------------------------------------------------------ сообщения диалога
+
+async def add_message(user_id: int, character_id: int, role: str, content: str) -> int:
+    return await _execute(
+        "INSERT INTO messages (user_id, character_id, role, content) VALUES (?, ?, ?, ?)",
+        (user_id, character_id, role, content),
+    )
+
+
+async def get_recent_messages(user_id: int, character_id: int, limit: int = 40) -> list:
+    """Последние `limit` сообщений в хронологическом порядке (старые → новые)."""
+    return await _fetchall(
+        "SELECT * FROM (SELECT * FROM messages WHERE user_id = ? AND character_id = ?"
+        " ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+        (user_id, character_id, limit),
+    )
+
+
+async def count_messages(user_id: int, character_id: int) -> int:
+    row = await _fetchone(
+        "SELECT COUNT(*) AS c FROM messages WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["c"]
+
+
+async def get_oldest_messages(user_id: int, character_id: int, limit: int) -> list:
+    return await _fetchall(
+        "SELECT * FROM messages WHERE user_id = ? AND character_id = ?"
+        " ORDER BY id ASC LIMIT ?",
+        (user_id, character_id, limit),
+    )
+
+
+async def delete_messages_by_ids(ids: list) -> None:
+    if not ids:
+        return
+    placeholders = ",".join("?" * len(ids))
+    await _execute(f"DELETE FROM messages WHERE id IN ({placeholders})", tuple(ids))
+
+
+async def get_last_message(user_id: int, character_id: int, role: str = None):
+    if role:
+        return await _fetchone(
+            "SELECT * FROM messages WHERE user_id = ? AND character_id = ? AND role = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (user_id, character_id, role),
+        )
+    return await _fetchone(
+        "SELECT * FROM messages WHERE user_id = ? AND character_id = ?"
+        " ORDER BY id DESC LIMIT 1",
+        (user_id, character_id),
+    )
+
+
+async def delete_last_assistant_message(user_id: int, character_id: int) -> bool:
+    """Удаляет последний ответ персонажа (для 🔄 Перегенерировать)."""
+    row = await get_last_message(user_id, character_id, role="assistant")
+    if not row:
+        return False
+    await _execute("DELETE FROM messages WHERE id = ?", (row["id"],))
+    return True
+
+
+async def reset_dialog(user_id: int, character_id: int) -> None:
+    """Сброс диалога и сюжетной летописи (/reset)."""
+    await _execute(
+        "DELETE FROM messages WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    await _execute(
+        "DELETE FROM dialogs WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+
+
+# ------------------------------------------------------------------ сюжетная летопись
+
+async def get_summary(user_id: int, character_id: int) -> str:
+    await _execute(
+        "INSERT OR IGNORE INTO dialogs (user_id, character_id) VALUES (?, ?)",
+        (user_id, character_id),
+    )
+    row = await _fetchone(
+        "SELECT summary FROM dialogs WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["summary"] or ""
+
+
+async def append_summary(user_id: int, character_id: int, addition: str) -> None:
+    current = await get_summary(user_id, character_id)
+    new_summary = (current + "\n" + addition).strip() if current else addition.strip()
+    await _execute(
+        "UPDATE dialogs SET summary = ?, updated_at = datetime('now')"
+        " WHERE user_id = ? AND character_id = ?",
+        (new_summary, user_id, character_id),
+    )
+
+
+# ------------------------------------------------------------------ персона пользователя
+
+async def get_persona(user_id: int):
+    return await _fetchone("SELECT * FROM personas WHERE user_id = ?", (user_id,))
+
+
+async def save_persona(user_id: int, name: str, appearance: str, personality: str) -> None:
+    await _execute(
+        "INSERT OR REPLACE INTO personas (user_id, name, appearance, personality)"
+        " VALUES (?, ?, ?, ?)",
+        (user_id, name, appearance, personality),
+    )
+
+
+# ------------------------------------------------------------------ настройки пользователя
+
+async def get_settings(user_id: int):
+    await _execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
+    return await _fetchone("SELECT * FROM user_settings WHERE user_id = ?", (user_id,))
+
+
+async def set_current_character(user_id: int, character_id: int) -> None:
+    await _execute(
+        "UPDATE user_settings SET current_character_id = ? WHERE user_id = ?",
+        (character_id, user_id),
+    )
+
+
+async def set_model(user_id: int, model: str = None) -> None:
+    await _execute(
+        "UPDATE user_settings SET model = ? WHERE user_id = ?",
+        (model, user_id),
+    )
+
+
+async def toggle_voice(user_id: int) -> bool:
+    settings = await get_settings(user_id)
+    new_value = 0 if settings["voice_enabled"] else 1
+    await _execute(
+        "UPDATE user_settings SET voice_enabled = ? WHERE user_id = ?",
+        (new_value, user_id),
+    )
+    return bool(new_value)
