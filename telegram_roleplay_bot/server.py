@@ -4,10 +4,19 @@
 и обрабатывает API:
   GET  /api/characters?filter=all|mine|<фандом> — каталог героев (с обложками)
   GET  /api/covers                             — пул обложек для выбора
+  POST /api/upload_cover  multipart «file»     — загрузка СВОЕЙ картинки обложки
+  GET  /api/album                              — «Альбом» (фото сцен из чатов)
+  DELETE /api/album?id=N                       — убрать фото из альбома
   GET  /api/history?character_id=N              — последние сообщения диалога
   POST /api/chat        {character_id, message | regenerate: true}
+                         → {reply, suggestions, reply_id, user_message_id}
   POST /api/image       {character_id}  → URL картины сцены (Pollinations)
   POST /api/voice       {character_id}  → audio/mpeg (edge-tts + запасной Google)
+  GET  /api/album                              — «Альбом» (фото сцен из чатов)
+  DELETE /api/album?id=N                       — убрать фото из альбома
+  GET/POST /api/favorite / DELETE?id=N         — «Сохранённое» (⭐ сообщения)
+  DELETE /api/message?id=N                     — удалить одно сообщение
+  GET/POST /api/prefs                          — авто-озвучка и другие настройки
   POST /api/reset       {character_id}
   POST /api/new_character {name, fandom, prompt, appearance, greeting, voice, cover}
   POST /api/cover       {character_id, cover} — сменить обложку своего героя
@@ -24,6 +33,7 @@ import json
 import logging
 import os
 import re
+import time
 
 from aiohttp import web
 
@@ -39,7 +49,16 @@ WEBAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
 COVERS_DIR = os.path.join(WEBAPP_DIR, "covers")
 
 # Допустимое имя файла обложки (безопасность: никакого пути вглубь).
-COVER_FILE_RE = re.compile(r"^[\wа-яёА-ЯЁ-]+\.(jpg|jpeg|png)$", re.IGNORECASE)
+COVER_FILE_RE = re.compile(r"^[\wа-яёА-ЯЁ-]+\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+
+# Типы картинок, которые можно загрузить как свою обложку (без Pillow:
+# сохраняем как есть, максимум 8 МБ).
+UPLOAD_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+UPLOAD_MAX_BYTES = 8 * 1024 * 1024
 
 # Голоса из выпадающего списка конструктора героев
 VOICE_CHOICES = [
@@ -136,6 +155,14 @@ def character_to_json(character) -> dict:
         "cover": character["cover"] if "cover" in character.keys() else "",
         "is_custom": bool(character["is_custom"]),
         "avatar_url": avatar_url,
+        # Данные для «📤 Поделиться героем» (импорт карточки на другом устройстве)
+        "appearance_prompt": (
+            character["appearance_prompt"]
+            if "appearance_prompt" in character.keys() else ""
+        ),
+        "raw_prompt": (
+            character["raw_prompt"] if "raw_prompt" in character.keys() else ""
+        ),
     }
 
 
@@ -224,6 +251,7 @@ async def api_chat(request: web.Request) -> web.Response:
     model = settings["model"] or config.LLM_MODEL
 
     # Режим «перегенерировать»: убираем последний ответ персонажа.
+    user_message_id = None
     if data.get("regenerate"):
         await db.delete_last_assistant_message(user_id, character["id"])
     else:
@@ -232,26 +260,118 @@ async def api_chat(request: web.Request) -> web.Response:
             return json_error(400, "Пустое сообщение")
         if len(message) > 4000:
             message = message[:4000]
-        await db.add_message(user_id, character["id"], "user", message)
+        user_message_id = await db.add_message(user_id, character["id"], "user", message)
 
     try:
-        reply = await services.roleplay_reply(user_id, character, persona, model)
+        reply, reply_id, suggestions = await services.roleplay_reply(
+            user_id, character, persona, model
+        )
     except Exception as exc:  # noqa: BLE001
         logger.error("LLM ошибка (webapp): %s", exc)
         return json_error(502, "Все модели сейчас недоступны "
                                "(лимит OpenRouter). Попробуй позже или смени модель.")
 
     schedule_memory_update(user_id, character["id"], character["name"])
-    return web.json_response({"reply": reply, "model": model})
+    return web.json_response({
+        "reply": reply,
+        "reply_id": reply_id,
+        "user_message_id": user_message_id,
+        "suggestions": suggestions,
+        "model": model,
+    })
 
 
 async def api_image(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
     character, _ = await load_character(request)
     if not character:
         return json_error(404, "Персонаж не найден")
+    url = services.build_scene_image_url(character["appearance_prompt"])
+    # Каждое сгенерированное фото попадает в «Альбом» (как в Emochi).
+    try:
+        await db.add_album_image(user_id, character["id"], url)
+    except Exception:  # noqa: BLE001
+        logger.exception("Не удалось добавить фото в альбом")
     return web.json_response({
-        "url": services.build_scene_image_url(character["appearance_prompt"]),
+        "url": url,
         "caption": f"📸 Сцена с «{character['name']}»",
+    })
+
+
+async def api_album_get(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
+    rows = await db.list_album(user_id)
+    images = []
+    for r in rows:
+        images.append({
+            "id": r["id"],
+            "character_id": r["character_id"],
+            "character_name": r["character_name"] or "Герой",
+            "character_avatar": (
+                cover_avatar_url(r["cover"])
+                if r["cover"] and "cover" in r.keys() else ""
+            ),
+            "url": r["url"],
+            "created_at": r["created_at"],
+        })
+    return web.json_response({"images": images})
+
+
+async def api_album_delete(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
+    try:
+        image_id = int(request.query.get("id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный id")
+    removed = await db.delete_album_image(user_id, image_id)
+    if not removed:
+        return json_error(404, "Фото не найдено")
+    return web.json_response({"ok": True})
+
+
+async def api_upload_cover(request: web.Request) -> web.Response:
+    """Загрузка собственной картинки обложки (multipart/form-data, поле file).
+
+    Картинка сохраняется в webapp/covers/upload_<user>_<ts>.<ext> и дальше
+    работает как любая обложка из пула: её можно выбрать для своего героя.
+    """
+    user_id = request["user"]["user_id"]
+    try:
+        post = await request.post()
+    except Exception:  # noqa: BLE001
+        return json_error(400, "Не удалось прочитать файл (нужен multipart)")
+    field = post.get("file")
+    if field is None or isinstance(field, str):
+        return json_error(400, "Файл не передан (поле «file»)")
+    data = field.file.read()
+    if not data:
+        return json_error(400, "Файл пустой")
+    if len(data) > UPLOAD_MAX_BYTES:
+        return json_error(400, "Слишком большая картинка (максимум 8 МБ)")
+
+    ctype = (field.content_type or "").split(";")[0].strip().lower()
+    ext = UPLOAD_TYPES.get(ctype)
+    if not ext and field.filename and "." in field.filename:
+        guess = field.filename.rsplit(".", 1)[1].lower()
+        if guess in ("jpg", "jpeg", "png", "webp"):
+            ext = ".jpg" if guess in ("jpg", "jpeg") else f".{guess}"
+    if not ext:
+        return json_error(400, "Поддерживаются только JPG, PNG или WEBP")
+    # Простая проверка «магических байтов» — не картинка, не сохраняем.
+    if not (data[:3] == b"\xff\xd8\xff"           # JPEG
+            or data[:8] == b"\x89PNG\r\n\x1a\n"    # PNG
+            or data[:4] == b"RIFF"):               # WEBP (RIFF....WEBP)
+        return json_error(400, "Файл не похож на изображение")
+
+    os.makedirs(COVERS_DIR, exist_ok=True)
+    name = f"upload_{user_id}_{int(time.time())}{ext}"
+    with open(os.path.join(COVERS_DIR, name), "wb") as f:
+        f.write(data)
+    logger.info("Пользователь %d загрузил обложку %s (%d КБ)",
+                user_id, name, len(data) // 1024)
+    return web.json_response({
+        "file": name,
+        "url": f"/static/covers/{name}",
     })
 
 
@@ -264,7 +384,9 @@ async def api_voice(request: web.Request) -> web.Response:
     if not last:
         return json_error(404, "Пока нечего озвучивать")
     try:
-        path = await services.synthesize_voice(last["content"], character["voice"])
+        path = await services.synthesize_voice(
+            last["content"], character["voice"], character["name"]
+        )
     except ValueError as exc:
         return json_error(422, str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -291,6 +413,77 @@ async def api_reset(request: web.Request) -> web.Response:
     if not character:
         return json_error(404, "Персонаж не найден")
     await db.reset_dialog(user_id, character["id"])
+    return web.json_response({"ok": True})
+
+
+async def api_message_delete(request: web.Request) -> web.Response:
+    """Удалить отдельное сообщение диалога (только из СВОЕЙ истории)."""
+    user_id = request["user"]["user_id"]
+    try:
+        message_id = int(request.query.get("id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный id")
+    if not message_id:
+        return json_error(400, "Некорректный id")
+    removed = await db.delete_user_message(user_id, message_id)
+    if not removed:
+        return json_error(404, "Сообщение не найдено")
+    return web.json_response({"ok": True})
+
+
+async def api_favorite_post(request: web.Request) -> web.Response:
+    """Сохранить сообщение в «Сохранённое» (⭐ в чате)."""
+    user_id = request["user"]["user_id"]
+    data = await read_json(request)
+    content = (data.get("content") or "").strip()[:8000]
+    if not content:
+        return json_error(400, "Пустое сообщение")
+    try:
+        character_id = int(data.get("character_id") or 0)
+    except (TypeError, ValueError):
+        character_id = 0
+    role = data.get("role") if data.get("role") in ("user", "assistant") else "assistant"
+    fav_id = await db.add_favorite(user_id, character_id, role, content)
+    return web.json_response({"ok": True, "id": fav_id})
+
+
+async def api_favorites_get(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
+    rows = await db.list_favorites(user_id)
+    items = []
+    for r in rows:
+        items.append({
+            "id": r["id"],
+            "character_id": r["character_id"],
+            "character_name": r["character_name"] or "Герой",
+            "role": r["role"],
+            "content": r["content"],
+            "created_at": r["created_at"],
+        })
+    return web.json_response({"items": items})
+
+
+async def api_favorite_delete(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
+    try:
+        fav_id = int(request.query.get("id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный id")
+    removed = await db.delete_favorite(user_id, fav_id)
+    if not removed:
+        return json_error(404, "Сохранение не найдено")
+    return web.json_response({"ok": True})
+
+
+async def api_prefs_get(request: web.Request) -> web.Response:
+    settings = await db.get_settings(request["user"]["user_id"])
+    return web.json_response({"voice_enabled": bool(settings["voice_enabled"])})
+
+
+async def api_prefs_post(request: web.Request) -> web.Response:
+    user_id = request["user"]["user_id"]
+    data = await read_json(request)
+    await db.set_voice_enabled(user_id, bool(data.get("voice_enabled")))
     return web.json_response({"ok": True})
 
 
@@ -335,6 +528,7 @@ async def api_new_character(request: web.Request) -> web.Response:
         cover=cover,
         is_custom=True,
         created_by=user_id,
+        raw_prompt=prompt,     # исходное описание — для «📤 Поделиться героем»
     )
     await db.set_current_character(user_id, character_id)
     character = await db.get_character(character_id)
@@ -407,7 +601,7 @@ async def index_handler(request: web.Request) -> web.Response:
 
 
 def create_app() -> web.Application:
-    app = web.Application(client_max_size=2 * 1024 * 1024)
+    app = web.Application(client_max_size=16 * 1024 * 1024)  # до 8 МБ обложка
     app.middlewares.append(auth_middleware)
 
     app.router.add_get("/", index_handler)
@@ -415,6 +609,9 @@ def create_app() -> web.Application:
 
     app.router.add_get("/api/characters", api_characters)
     app.router.add_get("/api/covers", api_covers)
+    app.router.add_post("/api/upload_cover", api_upload_cover)
+    app.router.add_get("/api/album", api_album_get)
+    app.router.add_delete("/api/album", api_album_delete)
     app.router.add_get("/api/history", api_history)
     app.router.add_post("/api/chat", api_chat)
     app.router.add_post("/api/image", api_image)
@@ -422,6 +619,12 @@ def create_app() -> web.Application:
     app.router.add_post("/api/reset", api_reset)
     app.router.add_post("/api/new_character", api_new_character)
     app.router.add_post("/api/cover", api_cover)
+    app.router.add_delete("/api/message", api_message_delete)
+    app.router.add_post("/api/favorite", api_favorite_post)
+    app.router.add_get("/api/favorites", api_favorites_get)
+    app.router.add_delete("/api/favorite", api_favorite_delete)
+    app.router.add_get("/api/prefs", api_prefs_get)
+    app.router.add_post("/api/prefs", api_prefs_post)
     app.router.add_get("/api/persona", api_persona_get)
     app.router.add_post("/api/persona", api_persona_post)
     app.router.add_get("/api/model", api_model_get)

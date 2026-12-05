@@ -6,9 +6,12 @@
 - сжатие старых сообщений в сюжетную летопись (долгосрочная память);
 - умная разбивка длинных ответов на несколько сообщений Telegram;
 - генерация картинок сцен (Pollinations.ai, бесплатно);
-- озвучка прямой речи: edge-tts с автоматическим запасным сервисом
-  Google Translate TTS; перед синтезом вырезается всё, что заключено
-  в *звёздочках*.
+- озвучка: edge-tts с эмоциональной просодией (темп и тон меняются по типу
+  предложения — восклицания, вопросы, многоточия) и автоматическим запасным
+  сервисом Google Translate TTS. Озвучивается ВСЁ сообщение: и речь, и
+  действия в *звёздочках* (маркеры вырезаются, слова остаются);
+- «варианты хода»: модель дописывает строку СОВЕТЫ: ... → парсер отрезает
+  её от ответа и превращает в подсказки для пользователя.
 """
 import asyncio
 import logging
@@ -101,6 +104,46 @@ def clean_llm_output(text: str) -> str:
 
 
 # ============================================================
+#  «Варианты хода»: строка СОВЕТЫ: в конце ответа
+# ============================================================
+
+SUGGEST_RULES = (
+    "🎲 ДОПОЛНЕНИЕ К ФОРМАТУ ОТВЕТА: после основного текста ролевого ответа "
+    "добавь ОДНУ завершающую строку вида:\n"
+    "СОВЕТЫ: вариант 1; вариант 2; вариант 3\n"
+    "где варианты — короткие (4–8 слов) подсказки возможных следующих "
+    "действий или фраз СОБЕСЕДНИКА ({{user}}), а не твоего персонажа. "
+    "Делай их интересными и разными по смыслу. Никаких других комментариев "
+    "после этой строки не добавляй."
+)
+
+_SUGGEST_LINE_RE = re.compile(
+    r"^\s*(?:СОВЕТЫ|ВАРИАНТЫ|SUGGESTIONS?)\s*[:—–-]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def split_suggestions(reply: str) -> tuple:
+    """Отделяет финальную строку «СОВЕТЫ: a; b; c» от текста ответа.
+    Возвращает (чистый_ответ, [подсказки]). Строки без СОВЕТЫ не трогает."""
+    lines = reply.rstrip().split("\n")
+    for i in range(len(lines) - 1, max(len(lines) - 4, -1), -1):
+        m = _SUGGEST_LINE_RE.match(lines[i])
+        if not m:
+            continue
+        suggestions = []
+        for chunk in re.split(r"[;|]", m.group(1)):
+            chunk = chunk.strip().strip('"«»').strip()
+            chunk = re.sub(r"^[-–—•*\d.\s]+", "", chunk).strip()
+            if len(chunk) >= 3:
+                suggestions.append(chunk[:60])
+            if len(suggestions) == 3:
+                break
+        return "\n".join(lines[:i]).rstrip(), suggestions
+    return reply.rstrip(), []
+
+
+# ============================================================
 #  LLM: OpenRouter с фоллбэком на запасные модели
 # ============================================================
 
@@ -133,18 +176,21 @@ async def chat_completion(messages: list, model: str,
     raise RuntimeError(f"Все модели недоступны: {last_error}")
 
 
-async def roleplay_reply(user_id: int, character, persona, model: str) -> str:
-    """Полный ролевой ход: контекст → LLM → сохранение ответа в БД."""
+async def roleplay_reply(user_id: int, character, persona, model: str):
+    """Полный ролевой ход: контекст → LLM → сохранение ответа в БД.
+    Возвращает (ответ, id_сообщения_в_БД, варианты_хода)."""
     summary = await db.get_summary(user_id, character["id"])
     system_prompt = build_system_prompt(character, persona, summary)
+    system_prompt += "\n\n" + SUGGEST_RULES
     history = await db.get_recent_messages(user_id, character["id"], config.CONTEXT_LIMIT)
 
     messages = [{"role": "system", "content": system_prompt}] + [
         {"role": m["role"], "content": m["content"]} for m in history
     ]
-    reply, _used_model = await chat_completion(messages, model)
-    await db.add_message(user_id, character["id"], "assistant", reply)
-    return reply
+    raw, _used_model = await chat_completion(messages, model)
+    reply, suggestions = split_suggestions(raw)
+    msg_id = await db.add_message(user_id, character["id"], "assistant", reply)
+    return reply, msg_id, suggestions
 
 
 # ============================================================
@@ -310,14 +356,71 @@ def resolve_voice(voice_key: str) -> dict:
 _EMOJI_RE = re.compile(r"[^\w\s.,!?;:\-—–«»\"'()…]+", flags=re.UNICODE)
 
 
-def extract_direct_speech(text: str) -> str:
-    """Вырезает всё внутри *звёздочек* (описания действий) — озвучивается
-    только прямая речь. Заодно убирает эмодзи и лишние пробелы."""
-    speech = re.sub(r"\*[\s\S]*?\*", " ", text)   # вырезаем *действия*
-    speech = speech.replace("*", "")              # на случай одиночной звёздочки
-    speech = _EMOJI_RE.sub(" ", speech)
-    speech = re.sub(r"\s+", " ", speech).strip(" -–—")
-    return speech.strip()
+def clean_for_tts(text: str, char_name: str = None) -> str:
+    """Готовит сообщение к озвучке БЕЗ потери слов: убирает только
+    служебные символы (*звёздочки* действий, эмодзи, подстановки {{…}}),
+    но озвучивается и речь, и повествование целиком."""
+    if char_name:
+        text = text.replace("{{char}}", char_name)
+    text = re.sub(r"\{\{\s*user\s*\}\}", "ты", text, flags=re.IGNORECASE)
+    text = re.sub(r"\{\{[^}]{0,40}\}\}", " ", text)          # прочие подстановки
+    text = text.replace("*", " ")                            # маркеры действий
+    text = _EMOJI_RE.sub(" ", text)                          # эмодзи и значки
+    text = re.sub(r"\s+", " ", text).strip(" -–— ")
+    return text.strip()
+
+
+# ---------------------------------------------------------------- просодия
+
+# Каждому типу предложения — свой темп и тон: восклицания звучат энергичнее,
+# вопросы — с подъёмом тона, многоточия и обрывы — тише и медленнее.
+_PROSODY = {
+    "excl":    {"rate": "+13%", "pitch": "+12Hz"},
+    "quest":   {"rate": "+2%",  "pitch": "+9Hz"},
+    "pause":   {"rate": "-12%", "pitch": "-7Hz"},
+    "neutral": {"rate": "+0%",  "pitch": "+0Hz"},
+}
+
+_SENT_RE = re.compile(r"[^.!?\n]+[.!?…]*")
+
+
+def classify_sentence(sentence: str) -> str:
+    tail = sentence[-3:]
+    if "!" in tail:
+        return "excl"
+    if "?" in tail:
+        return "quest"
+    if "…" in tail or tail[-1:] in ("—", "–", "-", ",", ";", ":"):
+        return "pause"
+    return "neutral"
+
+
+def prosody_groups(text: str, group_limit: int = 450) -> list:
+    """Режет текст на предложения и собирает подряд идущие предложения
+    одного тона в группы (минимум сетевых запросов, максимум эмоций).
+    Возвращает [(ключ_тона, текст_группы)]."""
+    groups: list = []
+    for raw in _SENT_RE.findall(text):
+        sent = raw.strip()
+        if not sent:
+            continue
+        tone = classify_sentence(sent)
+        if groups and groups[-1][0] == tone and len(groups[-1][1]) + len(sent) + 1 <= group_limit:
+            groups[-1] = (tone, f"{groups[-1][1]} {sent}")
+        else:
+            groups.append((tone, sent))
+    return groups
+
+
+def _hz_sum(*values: str) -> str:
+    """Складывает сдвиги высоты тона вида '-22Hz' + '+12Hz' → '-10Hz'."""
+    total = 0
+    for v in values:
+        try:
+            total += int(re.sub(r"[^\d+-]", "", v or "0") or 0)
+        except ValueError:
+            pass
+    return f"{total:+d}Hz"
 
 
 def trim_for_tts(text: str, limit: int = 3800) -> str:
@@ -331,33 +434,42 @@ def trim_for_tts(text: str, limit: int = 3800) -> str:
     return cut.strip()
 
 
-async def _edge_tts_bytes(speech: str, voice_key: str) -> bytes:
-    """Синтез через edge-tts (Microsoft). При сбое сервис возвращает ошибку —
-    звонящий код переходит на запасной провайдер."""
+async def _edge_tts_bytes(groups: list, voice_key: str) -> bytes:
+    """Синтез через edge-tts (Microsoft): каждая группа предложений — свой
+    запрос со своим темпом/тоном, mp3-потоки склеиваются. При сбое сервис
+    возвращает ошибку — звонящий код переходит на запасной провайдер."""
     preset = resolve_voice(voice_key)
     last_error = None
     for attempt in (1, 2):  # вторая попытка лечит разовые «затыки» сети
-        tmp_path = os.path.join(
-            tempfile.gettempdir(), f"rp_voice_{int(time.time() * 1000)}.mp3"
-        )
+        parts: list = []
         try:
-            communicate = edge_tts.Communicate(
-                speech, preset["voice"], pitch=preset["pitch"]
-            )
-            await asyncio.wait_for(communicate.save(tmp_path), timeout=90)
-            with open(tmp_path, "rb") as f:
-                audio = f.read()
+            for tone, chunk in groups:
+                prosody = _PROSODY.get(tone, _PROSODY["neutral"])
+                tmp_path = os.path.join(
+                    tempfile.gettempdir(), f"rp_voice_{int(time.time() * 1000)}.mp3"
+                )
+                try:
+                    communicate = edge_tts.Communicate(
+                        chunk,
+                        preset["voice"],
+                        rate=prosody["rate"],
+                        pitch=_hz_sum(preset["pitch"], prosody["pitch"]),
+                    )
+                    await asyncio.wait_for(communicate.save(tmp_path), timeout=90)
+                    with open(tmp_path, "rb") as f:
+                        parts.append(f.read())
+                finally:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+            audio = b"".join(parts)
             if len(audio) > 1000:
                 return audio
             last_error = RuntimeError("edge-tts вернул пустой файл")
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             logger.warning("edge-tts попытка %d не удалась: %s", attempt, exc)
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
         await asyncio.sleep(1)
     raise last_error or RuntimeError("edge-tts недоступен")
 
@@ -398,15 +510,15 @@ async def _google_tts_bytes(speech: str) -> bytes:
     return audio
 
 
-async def synthesize_voice(text: str, voice_key: str, out_path: str = None) -> str:
-    """Синтезирует озвучку прямой речи и возвращает путь к mp3-файлу.
-
-    Основной движок — edge-tts; если Microsoft недоступен (сеть провайдера,
-    устаревшая библиотека, блокировки), автоматически включается запасной
-    сервис Google Translate TTS."""
-    speech = extract_direct_speech(text)
+async def synthesize_voice(text: str, voice_key: str, char_name: str = None,
+                           out_path: str = None) -> str:
+    """Синтезирует озвучку СЕГО сообщения (речь + повествование) и возвращает
+    путь к mp3-файлу. Эмоции передаются просодией: темп и тон меняются от
+    предложения к предложению. Основной движок — edge-tts; если Microsoft
+    недоступен, автоматически включается запасной Google Translate TTS."""
+    speech = clean_for_tts(text, char_name)
     if not speech:
-        raise ValueError("В ответе нет прямой речи для озвучки")
+        raise ValueError("Нечего озвучивать: сообщение пустое")
     speech = trim_for_tts(speech)
     if out_path is None:
         out_path = os.path.join(
@@ -414,7 +526,7 @@ async def synthesize_voice(text: str, voice_key: str, out_path: str = None) -> s
         )
 
     try:
-        audio = await _edge_tts_bytes(speech, voice_key)
+        audio = await _edge_tts_bytes(prosody_groups(speech), voice_key)
     except Exception as exc:  # noqa: BLE001
         logger.warning("edge-tts недоступен (%s), включаю запасной Google TTS", exc)
         audio = await _google_tts_bytes(speech)

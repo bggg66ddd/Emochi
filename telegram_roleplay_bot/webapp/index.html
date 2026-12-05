@@ -17,13 +17,38 @@
       <div class="user-chip" id="user-chip">…</div>
     </header>
 
-    <div class="hero-banner">
-      <h1>Выбери героя<br>своей истории</h1>
-      <p>10 персонажей · своя персона · долгая память сюжета</p>
+    <!-- вкладки как в Emochi: «Чаты | Альбом | Сохранено» -->
+    <div class="screen-tabs">
+      <div class="stab active" id="tab-heroes">🎭 Герои</div>
+      <div class="stab" id="tab-album">🖼 Альбом <span class="stab-badge" id="album-count"></span></div>
+      <div class="stab" id="tab-favs">⭐ Сохр. <span class="stab-badge" id="favs-count"></span></div>
     </div>
 
-    <div class="chips" id="filter-chips"></div>
-    <div class="grid" id="char-grid"></div>
+    <div id="view-heroes">
+      <div class="hero-banner">
+        <h1>Выбери героя<br>своей истории</h1>
+        <p>10 персонажей · своя персона · долгая память сюжета</p>
+      </div>
+
+      <div class="chips" id="filter-chips"></div>
+      <div class="grid" id="char-grid"></div>
+    </div>
+
+    <div id="view-album" class="hidden">
+      <div class="album-wrap">
+        <h2 class="album-title">🖼 Альбом сцен</h2>
+        <p class="hint">Фотографии, которые ты сгенерировал кнопкой «📸 Фото» в чатах — как «Альбом» в Emochi.</p>
+        <div class="album-grid" id="album-grid"></div>
+      </div>
+    </div>
+
+    <div id="view-favs" class="hidden">
+      <div class="album-wrap">
+        <h2 class="album-title">⭐ Сохранённое</h2>
+        <p class="hint">Сообщения, которые ты сберёг из чатов долгим нажатием на пузырь.</p>
+        <div class="favs-list" id="favs-list"></div>
+      </div>
+    </div>
 
     <button id="btn-create" class="fab">＋ Создать героя</button>
   </section>
@@ -36,7 +61,7 @@
         <button class="icon-btn" data-close="modal-create">✕</button>
       </div>
       <form id="form-create" autocomplete="off">
-        <label>🖼 Обложка героя <small>(выбери арт из галереи — иначе сгенерируем по внешности)</small>
+        <label>🖼 Обложка героя <small>(выбери арт из галереи или загрузи свою — иначе сгенерируем по внешности)</small>
           <div class="cover-grid" id="cover-grid-create"></div>
         </label>
         <input type="hidden" id="c-cover" value="">
@@ -70,6 +95,7 @@
           <button type="button" class="btn ghost" data-close="modal-create">Отмена</button>
           <button type="submit" class="btn primary" id="btn-save-char">✅ Сохранить героя</button>
         </div>
+        <button type="button" class="btn ghost wide" id="btn-import-char">📥 Импорт героя из карточки</button>
       </form>
     </div>
   </div>
@@ -90,10 +116,13 @@
 
     <div class="chat-messages" id="chat-messages"></div>
 
+    <div class="suggestions hidden" id="suggestions"></div>
+
     <div class="actionbar">
       <button class="action-btn" id="btn-photo" title="Фото сцены">📸<span>Фото</span></button>
       <button class="action-btn" id="btn-regen" title="Перегенерировать">🔄<span>Заново</span></button>
-      <button class="action-btn" id="btn-voice" title="Озвучить прямую речь">🎙<span>Голос</span></button>
+      <button class="action-btn" id="btn-voice" title="Озвучить последнее сообщение целиком (речь + действия)">🎙<span>Голос</span></button>
+      <button class="action-btn" id="btn-speech" title="Подсветка реплик: речь персонажа и твоя речь">✏️<span>Реплики</span></button>
       <button class="action-btn" id="btn-settings" title="Настройки">⚙️<span>Ещё</span></button>
     </div>
 
@@ -126,9 +155,24 @@
       </label>
       <button class="btn ghost wide" id="btn-save-persona">💾 Сохранить персону</button>
 
+      <h3 class="sec-title">🎨 Тема оформления</h3>
+      <div class="theme-row" id="theme-row"></div>
+
+      <h3 class="sec-title">🎙 Озвучка</h3>
+      <label class="switch-row">
+        <input type="checkbox" id="chk-autovoice">
+        <span>Авто-озвучка ответов персонажа</span>
+      </label>
+
+      <div id="share-block">
+        <h3 class="sec-title">📤 Поделиться</h3>
+        <button class="btn ghost wide" id="btn-share-char">📤 Скопировать карточку героя</button>
+        <p class="hint">Друг вставит её у себя: «＋ Создать героя» → «📥 Импорт героя».</p>
+      </div>
+
       <div id="cover-settings-block" class="hidden">
         <h3 class="sec-title">🖼 Обложка героя</h3>
-        <p class="hint">Менять обложку можно только у своих героев. Выбери арт — он обновится сразу.</p>
+        <p class="hint">Менять обложку можно только у своих героев: выбери арт из галереи или загрузи свою картинку (📷-плитка) — он обновится сразу.</p>
         <div class="cover-grid" id="cover-grid-settings"></div>
       </div>
 
@@ -136,6 +180,41 @@
       <button class="btn danger wide" id="btn-reset">Сбросить чат и летопись</button>
     </div>
   </div>
+
+  <!-- ==================== МЕНЮ СООБЩЕНИЯ (долгое нажатие) ==================== -->
+  <div id="modal-msg" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>💬 Сообщение</h2>
+        <button class="icon-btn" data-close="modal-msg">✕</button>
+      </div>
+      <p class="msg-preview" id="msg-preview"></p>
+      <div class="msg-menu">
+        <button class="btn ghost wide" id="btn-msg-fav">⭐ Сохранить</button>
+        <button class="btn ghost wide" id="btn-msg-copy">📋 Копировать текст</button>
+        <button class="btn danger wide" id="btn-msg-del">🗑 Удалить из диалога</button>
+      </div>
+      <p class="hint">Приветственное сообщение удалить нельзя — только сохранить или скопировать.</p>
+    </div>
+  </div>
+
+  <!-- ==================== ПРОСМОТР ФОТО ИЗ АЛЬБОМА ==================== -->
+  <div id="modal-photo" class="modal hidden">
+    <div class="modal-card photo-card">
+      <div class="modal-head">
+        <h2>🖼 Альбом</h2>
+        <button class="icon-btn" data-close="modal-photo">✕</button>
+      </div>
+      <img id="photo-full" src="" alt="Сцена">
+      <p class="hint" id="photo-caption"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn danger" id="btn-photo-del">🗑 Удалить</button>
+        <button type="button" class="btn ghost" data-close="modal-photo">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="cover-upload" accept="image/jpeg,image/png,image/webp">
 
   <div id="toast" class="hidden"></div>
 </div>

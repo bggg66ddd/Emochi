@@ -61,9 +61,17 @@ function escapeHtml(s) {
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-/* *действия* → курсив золотистым; остальное — как есть */
+/* *действия* → курсив золотистым; прямая речь («…», "…", «— …» в начале
+   строки) оборачивается в .speech — подсветка включается кнопкой ✏️ Реплики */
 function formatRp(text) {
-  return escapeHtml(text).replace(/\*(.+?)\*/g, '<em class="act">$1</em>');
+  let out = escapeHtml(text).replace(/\*(.+?)\*/g, '<em class="act">$1</em>');
+  out = out
+    .replace(/«([^»]+)»/g, '<span class="speech">«$1»</span>')
+    .replace(/&quot;(.+?)&quot;/g, '<span class="speech">&quot;$1&quot;</span>');
+  // Реплика после тире в начале строки (русская ролевая традиция)
+  out = out.replace(/(^|\n)([—–])\s*([^\n<]+)/g,
+    '$1<span class="speech dash">$2 $3</span>');
+  return out;
 }
 
 function toast(text, isError = false) {
@@ -94,9 +102,40 @@ const state = {
   lastVoiceUrl: null,
   covers: null,            // пул обложек (ленивая загрузка /api/covers)
   pickedCover: "",         // выбранная обложка в конструкторе
+  prefs: { voice_enabled: false },   // авто-озвучка (сервер)
 };
 
-/* ---------- Пул обложек (реальный арт из webapp/covers) ---------- */
+/* ---------- Темы оформления (как «Тема» в Emochi) ---------- */
+
+const THEMES = {
+  neon:    { name: "Неон",     swatch: "linear-gradient(135deg,#a855f7,#ec4899)" },
+  sunset:  { name: "Закат",    swatch: "linear-gradient(135deg,#f97316,#ec4899)" },
+  ocean:   { name: "Океан",    swatch: "linear-gradient(135deg,#3b82f6,#22d3ee)" },
+  emerald: { name: "Изумруд",  swatch: "linear-gradient(135deg,#10b981,#84cc16)" },
+};
+const THEME_KEY = "rp_theme";
+
+function applyTheme(name) {
+  if (!THEMES[name]) name = "neon";
+  document.body.dataset.theme = name === "neon" ? "" : name;
+  localStorage.setItem(THEME_KEY, name);
+  document.querySelectorAll(".theme-swatch").forEach((el) => {
+    el.classList.toggle("selected", el.dataset.theme === name);
+  });
+}
+
+function buildThemeRow() {
+  $("theme-row").innerHTML = Object.entries(THEMES).map(([key, t]) => `
+    <div class="theme-swatch ${localStorage.getItem(THEME_KEY) === key ? "selected" : ""}"
+         data-theme="${key}" title="${t.name}">
+      <span class="sw" style="background:${t.swatch}"></span><small>${t.name}</small>
+    </div>`).join("");
+  $("theme-row").querySelectorAll(".theme-swatch").forEach((el) => {
+    el.onclick = () => { haptic("medium"); applyTheme(el.dataset.theme); };
+  });
+}
+
+/* ---------- Пул обложек (реальный арт из webapp/covers + свои загрузки) ---------- */
 
 async function ensureCovers() {
   if (state.covers) return state.covers;
@@ -105,17 +144,23 @@ async function ensureCovers() {
   return state.covers;
 }
 
+/* Контекст текущего пикера — куда вставить загруженную картинку */
+let coverPickerCtx = null;
+
 function buildCoverGrid(containerId, selectedFile, onPick) {
+  coverPickerCtx = { containerId, selectedFile, onPick };
   const box = $(containerId);
-  if (!state.covers.length) {
-    box.innerHTML = '<p class="hint">Обложки не найдены (папка webapp/covers пуста)</p>';
-    return;
-  }
-  box.innerHTML = state.covers.map((c) => `
+  const tiles = state.covers.map((c) => `
     <div class="cover-item ${c.file === selectedFile ? "selected" : ""}" data-file="${escapeHtml(c.file)}">
       <img loading="lazy" src="${escapeHtml(c.url)}" alt="обложка">
     </div>`).join("");
-  box.querySelectorAll(".cover-item").forEach((el) => {
+  const upload = `
+    <label class="cover-item upload" for="cover-upload" title="Загрузить свою картинку">
+      <span class="up-ico">📷</span><span class="up-txt">Загрузить своё</span>
+    </label>`;
+  box.innerHTML = upload + (state.covers.length ? tiles
+    : '<p class="hint" style="grid-column:1/-1">Других обложек пока нет — загрузи свою!</p>');
+  box.querySelectorAll(".cover-item:not(.upload)").forEach((el) => {
     el.onclick = () => {
       haptic();
       box.querySelectorAll(".cover-item").forEach((x) => x.classList.remove("selected"));
@@ -124,6 +169,68 @@ function buildCoverGrid(containerId, selectedFile, onPick) {
     };
   });
 }
+
+/* Загрузка собственной картинки обложки: <label for> открывает выбор файла
+   даже там, где программный .click() на скрытом input заблокирован WebView. */
+$("cover-upload").onchange = async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  if (!coverPickerCtx) return;
+  const ctx = coverPickerCtx;
+  if (file.size > 8 * 1024 * 1024) {
+    haptic("error");
+    toast("Слишком большая картинка — нужно до 8 МБ", true);
+    return;
+  }
+  toast("⏳ Загружаю картинку…");
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/upload_cover", {
+      method: "POST",
+      headers: { "X-Telegram-Init-Data": initData() },
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Ошибка ${res.status}`);
+    state.covers = null;                       // пул обновился
+    await ensureCovers();
+    buildCoverGrid(ctx.containerId, data.file, ctx.onPick);
+    const tile = $(ctx.containerId).querySelector(
+      `.cover-item[data-file="${CSS.escape(data.file)}"]`
+    );
+    if (tile) tile.click();                    // сразу выбрать загруженную
+    haptic("success");
+    toast("✅ Твоя обложка загружена!");
+  } catch (e) {
+    haptic("error");
+    toast(e.message, true);
+  }
+};
+
+/* ---------- Подсветка реплик (кнопка ✏️) ---------- */
+
+const SPEECH_KEY = "rp_speech_on";
+
+function speechOn() {
+  return localStorage.getItem(SPEECH_KEY) !== "0";  // по умолчанию ВКЛ
+}
+
+function applySpeechMode() {
+  const on = speechOn();
+  $("chat-messages").classList.toggle("speech-on", on);
+  $("btn-speech").classList.toggle("on", on);
+}
+
+$("btn-speech").onclick = () => {
+  haptic();
+  localStorage.setItem(SPEECH_KEY, speechOn() ? "0" : "1");
+  applySpeechMode();
+  toast(speechOn()
+    ? "✏️ Реплики подсвечены: речь героя — золотом, твоя — бирюзой"
+    : "✏️ Подсветка реплик выключена");
+};
 
 /* ============================================================
    ЭКРАН 1: КАТАЛОГ
@@ -186,6 +293,125 @@ async function loadCatalog() {
 }
 
 /* ============================================================
+   ВКЛАДКИ «ГЕРОИ | АЛЬБОМ | СОХРАНЁННОЕ» (как в Emochi)
+   ============================================================ */
+
+function switchCatalogView(view) {
+  $("view-heroes").classList.toggle("hidden", view !== "heroes");
+  $("view-album").classList.toggle("hidden", view !== "album");
+  $("view-favs").classList.toggle("hidden", view !== "favs");
+  $("tab-heroes").classList.toggle("active", view === "heroes");
+  $("tab-album").classList.toggle("active", view === "album");
+  $("tab-favs").classList.toggle("active", view === "favs");
+  $("btn-create").classList.toggle("hidden", view !== "heroes");
+  if (view === "album") renderAlbum();
+  if (view === "favs") renderFavs();
+}
+
+$("tab-heroes").onclick = () => { haptic(); switchCatalogView("heroes"); };
+$("tab-album").onclick = () => { haptic(); switchCatalogView("album"); };
+$("tab-favs").onclick = () => { haptic(); switchCatalogView("favs"); };
+
+async function renderAlbum() {
+  const grid = $("album-grid");
+  try {
+    const data = await api("/api/album");
+    const items = data.images || [];
+    $("album-count").textContent = items.length || "";
+    if (!items.length) {
+      grid.innerHTML = `
+        <div class="album-empty">
+          <div class="album-empty-ico">🖼</div>
+          Пока пусто.<br>Открой чат и нажми «📸 Фото» — каждая сцена
+          сохранится здесь, как в «Альбоме» Emochi.
+        </div>`;
+      return;
+    }
+    grid.innerHTML = items.map((it) => `
+      <div class="album-tile" data-id="${it.id}">
+        <img loading="lazy" src="${escapeHtml(it.url)}" alt="сцена">
+        <div class="cap">🎭 ${escapeHtml(it.character_name)}</div>
+      </div>`).join("");
+    grid.querySelectorAll(".album-tile").forEach((el) => {
+      el.onclick = () => {
+        const it = items.find((x) => x.id === Number(el.dataset.id));
+        openPhoto(it);
+      };
+    });
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+/* Просмотр фото альбома */
+let currentPhoto = null;
+
+function openPhoto(it) {
+  if (!it) return;
+  currentPhoto = it;
+  $("photo-full").src = it.url;
+  $("photo-caption").textContent =
+    `🎭 ${it.character_name} · ${String(it.created_at || "").slice(0, 16)}`;
+  openModal("modal-photo");
+}
+
+$("btn-photo-del").onclick = async () => {
+  if (!currentPhoto) return;
+  try {
+    await api(`/api/album?id=${currentPhoto.id}`, { method: "DELETE" });
+    closeModal("modal-photo");
+    haptic("success");
+    toast("🗑 Фото удалено из альбома");
+    renderAlbum();
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+/* ---------- ⭐ Сохранённое (как «Сохранено» в Emochi) ---------- */
+
+async function renderFavs() {
+  const list = $("favs-list");
+  try {
+    const data = await api("/api/favorites");
+    const items = data.items || [];
+    $("favs-count").textContent = items.length || "";
+    if (!items.length) {
+      list.innerHTML = `
+        <div class="album-empty">
+          <div class="album-empty-ico">⭐</div>
+          Пока ничего не сохранено.<br>Долгое нажатие на сообщение в чате
+          откроет меню — жми «⭐ Сохранить».
+        </div>`;
+      return;
+    }
+    list.innerHTML = items.map((f) => `
+      <div class="fav-card">
+        <div class="fav-head">
+          <span class="fav-who">${f.role === "user" ? "👤" : "🎭"} ${escapeHtml(f.character_name)}</span>
+          <span class="fav-date">${escapeHtml(String(f.created_at || "").slice(0, 16))}</span>
+        </div>
+        <div class="fav-text">${formatRp(f.content)}</div>
+        <button class="fav-del" data-id="${f.id}">🗑 Убрать</button>
+      </div>`).join("");
+    list.querySelectorAll(".fav-del").forEach((el) => {
+      el.onclick = async () => {
+        try {
+          await api(`/api/favorite?id=${el.dataset.id}`, { method: "DELETE" });
+          haptic("success");
+          toast("🗑 Убрано из сохранённого");
+          renderFavs();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      };
+    });
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+/* ============================================================
    ЭКРАН 2: КОНСТРУКТОР ГЕРОЯ
    ============================================================ */
 
@@ -202,6 +428,29 @@ $("btn-create").onclick = async () => {
     });
   } catch (e) {
     toast(e.message, true);
+  }
+};
+
+/* 📥 Импорт героя из карточки (JSON от «📤 Поделиться героем») */
+$("btn-import-char").onclick = () => {
+  const raw = window.prompt("Вставь код карточки героя:");
+  if (!raw) return;
+  try {
+    const card = JSON.parse(raw.trim());
+    if (card.name) $("c-name").value = String(card.name).slice(0, 64);
+    if (card.fandom) $("c-fandom").value = String(card.fandom).slice(0, 64);
+    if (card.prompt) $("c-prompt").value = String(card.prompt).slice(0, 4000);
+    if (card.appearance) $("c-appearance").value = String(card.appearance).slice(0, 900);
+    if (card.greeting) $("c-greeting").value = String(card.greeting).slice(0, 2000);
+    const voice = $("c-voice");
+    if (card.voice && [...voice.options].some((o) => o.value === card.voice)) {
+      voice.value = card.voice;
+    }
+    haptic("success");
+    toast("📥 Карточка распознана — проверь поля и сохрани");
+  } catch (e) {
+    haptic("error");
+    toast("Не похоже на карточку героя (нужен JSON)", true);
   }
 };
 
@@ -253,10 +502,12 @@ function rpVars(text) {
     .replace(/\{\{char\}\}/gi, state.currentChar ? state.currentChar.name : "Персонаж");
 }
 
-function addBubble(role, content, asHtml = false) {
+function addBubble(role, content, msgId = null) {
   const div = document.createElement("div");
   div.className = `msg ${role}`;
-  div.innerHTML = asHtml ? content : formatRp(rpVars(content));
+  div.innerHTML = formatRp(rpVars(content));
+  div.dataset.raw = content;                     // оригинал для ⭐/📋/🗑
+  if (msgId) div.dataset.msgId = msgId;
   $("chat-messages").appendChild(div);
   scrollChat();
   return div;
@@ -299,7 +550,8 @@ function scrollChat() {
 function renderHistory(messages) {
   const box = $("chat-messages");
   box.innerHTML = "";
-  messages.forEach((m) => addBubble(m.role === "user" ? "user" : "char", m.content));
+  messages.forEach((m) =>
+    addBubble(m.role === "user" ? "user" : "char", m.content, m.id));
 }
 
 function showUserChip() {
@@ -347,28 +599,58 @@ async function openChat(characterId) {
 
 $("btn-back").onclick = () => { haptic(); showScreen("screen-catalog"); };
 
+/* ---------- 💡 Варианты хода (как подсказки в Emochi) ---------- */
+
+function renderSuggestions(list) {
+  const bar = $("suggestions");
+  bar.innerHTML = "";
+  if (!list || !list.length) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.innerHTML = list.map((s, i) =>
+    `<button class="sug-chip" data-i="${i}">${escapeHtml(s)}</button>`).join("");
+  bar.classList.remove("hidden");
+  bar.querySelectorAll(".sug-chip").forEach((el) => {
+    el.onclick = () => {
+      haptic();
+      $("chat-input").value = el.textContent;
+      renderSuggestions([]);
+      sendCurrentMessage();
+    };
+  });
+}
+
 async function sendCurrentMessage() {
   const input = $("chat-input");
   const text = input.value.trim();
   if (!text || !state.currentChar) return;
   input.value = "";
   autoGrow(input);
-  addBubble("user", text);
-  await runTurn({ character_id: state.currentChar.id, message: text });
+  renderSuggestions([]);
+  const bubble = addBubble("user", text);
+  await runTurn({ character_id: state.currentChar.id, message: text }, {
+    userBubble: bubble,
+  });
 }
 
-async function runTurn(body, replaceLast = false) {
+async function runTurn(body, opts = {}) {
   const typing = addTyping();
   setActionsDisabled(true);
   try {
     const data = await api("/api/chat", { method: "POST", body });
     typing.remove();
-    if (replaceLast) {
+    if (opts.replaceLast) {
       const all = $("chat-messages").querySelectorAll(".msg.char:not(.typing)");
       if (all.length) all[all.length - 1].remove();
     }
-    addBubble("char", data.reply);
+    const bubble = addBubble("char", data.reply, data.reply_id);
+    if (opts.userBubble && data.user_message_id) {
+      opts.userBubble.dataset.msgId = data.user_message_id;
+    }
+    renderSuggestions(data.suggestions);
     haptic("success");
+    if (state.prefs.voice_enabled) autoVoice();   // 🎙 авто-озвучка
   } catch (e) {
     typing.remove();
     haptic("error");
@@ -424,22 +706,30 @@ $("btn-photo").onclick = async () => {
 $("btn-regen").onclick = () => {
   if (!state.currentChar) return;
   haptic();
-  runTurn({ character_id: state.currentChar.id, regenerate: true }, true);
+  renderSuggestions([]);
+  runTurn({ character_id: state.currentChar.id, regenerate: true }, { replaceLast: true });
 };
 
-/* --- 🎙 Озвучить прямую речь --- */
+/* --- 🎙 Озвучить последнее сообщение (целиком, с эмоциями) --- */
+async function fetchVoiceBlob() {
+  return await api("/api/voice", {
+    method: "POST", body: { character_id: state.currentChar.id },
+  });
+}
+
+function attachAudio(blob) {
+  if (state.lastVoiceUrl) URL.revokeObjectURL(state.lastVoiceUrl);
+  state.lastVoiceUrl = URL.createObjectURL(blob);
+  return addAudioPlayer(state.lastVoiceUrl);
+}
+
 $("btn-voice").onclick = async () => {
   if (!state.currentChar) return;
   haptic();
   const btn = $("btn-voice");
   btn.disabled = true;
   try {
-    const blob = await api("/api/voice", {
-      method: "POST", body: { character_id: state.currentChar.id },
-    });
-    if (state.lastVoiceUrl) URL.revokeObjectURL(state.lastVoiceUrl);
-    state.lastVoiceUrl = URL.createObjectURL(blob);
-    addAudioPlayer(state.lastVoiceUrl);
+    attachAudio(await fetchVoiceBlob());
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -447,14 +737,135 @@ $("btn-voice").onclick = async () => {
   }
 };
 
+/* 🎙 Автоозвучка: проигрывает ответ сразу после его появления */
+async function autoVoice() {
+  try {
+    const blob = await fetchVoiceBlob();
+    const player = attachAudio(blob);
+    const audio = player.querySelector("audio");
+    audio.play().catch(() => {});   // без жеста пользователя может быть запрет — тихо пропускаем
+  } catch (e) { /* авто-озвучка не должна ронять чат */ }
+}
+
 /* ============================================================
-   НАСТРОЙКИ: модель, персона, сброс
+   МЕНЮ СООБЩЕНИЯ: долгое нажатие / правый клик по пузырю
+   (⭐ Сохранить · 📋 Копировать · 🗑 Удалить)
    ============================================================ */
+
+let msgMenuTarget = null;
+
+function openMsgMenu(bubble) {
+  if (!bubble || bubble.classList.contains("typing")) return;
+  msgMenuTarget = bubble;
+  const preview = bubble.dataset.raw || bubble.textContent || "";
+  $("msg-preview").textContent = preview.slice(0, 160) + (preview.length > 160 ? "…" : "");
+  $("btn-msg-del").disabled = !bubble.dataset.msgId;
+  openModal("modal-msg");
+}
+
+function bindMessageMenu() {
+  const box = $("chat-messages");
+  let timer = null;
+  let startX = 0, startY = 0;
+  box.addEventListener("pointerdown", (ev) => {
+    const bubble = ev.target.closest(".msg");
+    if (!bubble) return;
+    startX = ev.clientX; startY = ev.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      haptic("medium");
+      openMsgMenu(bubble);
+      timer = null;
+    }, 550);
+  });
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  box.addEventListener("pointerup", cancel);
+  box.addEventListener("pointercancel", cancel);
+  box.addEventListener("pointerleave", cancel);
+  box.addEventListener("pointermove", (ev) => {
+    if (timer && (Math.abs(ev.clientX - startX) > 12 || Math.abs(ev.clientY - startY) > 12)) {
+      cancel();
+    }
+  });
+  box.addEventListener("contextmenu", (ev) => {
+    const bubble = ev.target.closest(".msg");
+    if (!bubble) return;
+    ev.preventDefault();
+    haptic("medium");
+    openMsgMenu(bubble);
+  });
+}
+
+$("btn-msg-fav").onclick = async () => {
+  if (!msgMenuTarget || !state.currentChar) return;
+  try {
+    await api("/api/favorite", {
+      method: "POST",
+      body: {
+        character_id: state.currentChar.id,
+        role: msgMenuTarget.classList.contains("user") ? "user" : "assistant",
+        content: msgMenuTarget.dataset.raw || msgMenuTarget.textContent,
+      },
+    });
+    closeModal("modal-msg");
+    haptic("success");
+    toast("⭐ Сохранено — смотри вкладку «Сохранённое»");
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+$("btn-msg-copy").onclick = async () => {
+  if (!msgMenuTarget) return;
+  const text = rpVars(msgMenuTarget.dataset.raw || "");
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("📋 Скопировано");
+  } catch (e) {
+    // запасной путь для WebView без clipboard-доступа
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast("📋 Скопировано"); }
+    catch (e2) { toast("Не удалось скопировать", true); }
+    ta.remove();
+  }
+  closeModal("modal-msg");
+};
+
+$("btn-msg-del").onclick = async () => {
+  if (!msgMenuTarget) return;
+  const id = msgMenuTarget.dataset.msgId;
+  if (!id) return;
+  try {
+    await api(`/api/message?id=${id}`, { method: "DELETE" });
+    msgMenuTarget.remove();
+    closeModal("modal-msg");
+    haptic("success");
+    toast("🗑 Сообщение удалено");
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+bindMessageMenu();
+
+/* ============================================================
+   НАСТРОЙКИ: модель, персона, тема, авто-озвучка, сброс
+   ============================================================ */
+
+async function loadPrefs() {
+  try {
+    state.prefs = await api("/api/prefs");
+  } catch (e) { /* дефолт: авто-озвучка выключена */ }
+}
 
 $("btn-settings").onclick = async () => {
   if (!state.currentChar) return;
   haptic("medium");
   openModal("modal-settings");
+  $("chk-autovoice").checked = !!state.prefs.voice_enabled;
   try {
     const [models, persona] = await Promise.all([api("/api/model"), api("/api/persona")]);
     $("sel-model").innerHTML = models.available
@@ -466,8 +877,9 @@ $("btn-settings").onclick = async () => {
   } catch (e) {
     toast(e.message, true);
   }
-  /* Обложка меняется только у своих героев */
+  /* Обложка и «Поделиться» — только у своих героев */
   const block = $("cover-settings-block");
+  $("share-block").classList.toggle("hidden", !state.currentChar.is_custom);
   if (state.currentChar.is_custom) {
     block.classList.remove("hidden");
     try {
@@ -478,6 +890,42 @@ $("btn-settings").onclick = async () => {
     }
   } else {
     block.classList.add("hidden");
+  }
+};
+
+$("chk-autovoice").onchange = async () => {
+  const on = $("chk-autovoice").checked;
+  state.prefs.voice_enabled = on;
+  try {
+    await api("/api/prefs", { method: "POST", body: { voice_enabled: on } });
+    haptic("success");
+    toast(on ? "🎙 Авто-озвучка включена" : "🎙 Авто-озвучка выключена");
+  } catch (e) {
+    $("chk-autovoice").checked = !on;
+    toast(e.message, true);
+  }
+};
+
+/* 📤 Поделиться героем: JSON-карточка в буфер обмена */
+$("btn-share-char").onclick = async () => {
+  const c = state.currentChar;
+  if (!c) return;
+  const card = {
+    app: "rp-miniapp",
+    name: c.name,
+    fandom: c.fandom,
+    prompt: c.raw_prompt || "",
+    appearance: c.appearance_prompt || "",
+    greeting: c.greeting || "",
+    voice: c.voice || "male",
+  };
+  const json = JSON.stringify(card);
+  try {
+    await navigator.clipboard.writeText(json);
+    haptic("success");
+    toast("📤 Карточка скопирована — вставь её другу");
+  } catch (e) {
+    window.prompt("Скопируй карточку героя вручную:", json);
   }
 };
 
@@ -555,6 +1003,9 @@ document.querySelectorAll(".modal").forEach((m) => {
 
 /* ---------- Старт ---------- */
 showUserChip();
+applySpeechMode();
+buildThemeRow();
+loadPrefs();
 loadCatalog();
 if (!initData()) {
   toast("Открой через Telegram-бота для полной версии (или включи DEV_MODE)", true);

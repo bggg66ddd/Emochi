@@ -20,6 +20,32 @@
   --radius: 20px;
 }
 
+/* ---------- Темы оформления (Настройки → 🎨 Тема) ---------- */
+
+body[data-theme="sunset"] {
+  --neon: #f97316; --neon-2: #ec4899;
+  --grad: linear-gradient(135deg, #f97316 0%, #ec4899 60%, #ef4444 110%);
+  --grad-btn: linear-gradient(135deg, #fb923c, #ec4899);
+  --glow: 0 0 22px rgba(249, 115, 22, 0.35);
+  --act-color: #fbbf24;
+}
+
+body[data-theme="ocean"] {
+  --neon: #3b82f6; --neon-2: #22d3ee;
+  --grad: linear-gradient(135deg, #3b82f6 0%, #22d3ee 60%, #818cf8 110%);
+  --grad-btn: linear-gradient(135deg, #2563eb, #22d3ee);
+  --glow: 0 0 22px rgba(59, 130, 246, 0.35);
+  --act-color: #7dd3fc;
+}
+
+body[data-theme="emerald"] {
+  --neon: #10b981; --neon-2: #84cc16;
+  --grad: linear-gradient(135deg, #10b981 0%, #84cc16 60%, #22d3ee 110%);
+  --grad-btn: linear-gradient(135deg, #059669, #84cc16);
+  --glow: 0 0 22px rgba(16, 185, 129, 0.35);
+  --act-color: #bef264;
+}
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 html, body { height: 100%; }
@@ -168,6 +194,60 @@ body {
 }
 .fab:active { transform: translateX(-50%) scale(0.97); }
 
+/* ==================== ВКЛАДКИ «ГЕРОИ | АЛЬБОМ» ==================== */
+
+.screen-tabs {
+  display: flex; gap: 6px; margin: 10px 18px 0;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px;
+}
+.stab {
+  flex: 1; text-align: center; padding: 9px 0; cursor: pointer; user-select: none;
+  border-radius: 999px; font-size: 13.5px; font-weight: 700; color: var(--muted);
+  transition: all 0.18s ease;
+}
+.stab.active {
+  color: #fff; background: var(--grad-btn); box-shadow: var(--glow);
+}
+.stab-badge {
+  display: inline-block; min-width: 18px; margin-left: 4px; padding: 1px 6px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 800;
+  background: rgba(255, 255, 255, 0.18); color: #fff;
+}
+.stab:not(.active) .stab-badge { background: rgba(168, 85, 247, 0.25); }
+
+.album-wrap { padding: 4px 18px 120px; }
+.album-title { font-size: 20px; font-weight: 900; margin: 14px 0 4px; }
+.album-wrap .hint { margin-bottom: 12px; }
+
+.album-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+}
+@media (max-width: 380px) { .album-grid { grid-template-columns: repeat(2, 1fr); } }
+
+.album-tile {
+  position: relative; aspect-ratio: 3 / 4; border-radius: 14px; overflow: hidden;
+  cursor: pointer; background: var(--bg-2); border: 1px solid var(--border);
+  transition: transform 0.15s ease, border-color 0.15s ease;
+  animation: pop 0.3s ease both;
+}
+.album-tile:active { transform: scale(0.95); }
+.album-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.album-tile .cap {
+  position: absolute; inset: auto 0 0 0; z-index: 1;
+  font-size: 10.5px; font-weight: 700; color: #fff;
+  padding: 16px 8px 7px;
+  background: linear-gradient(180deg, transparent, rgba(13, 10, 24, 0.92));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.album-empty {
+  grid-column: 1 / -1; text-align: center; color: var(--muted);
+  font-size: 13.5px; line-height: 1.6; padding: 46px 16px;
+  background: var(--panel); border: 1px dashed var(--border); border-radius: 18px;
+}
+.album-empty-ico { font-size: 34px; margin-bottom: 10px; }
+
 /* ==================== ЧАТ ==================== */
 
 /* арт-фон чата: обложка персонажа размытая, с тёмной заливкой поверх */
@@ -184,6 +264,7 @@ body {
 }
 #screen-chat > header,
 #screen-chat > .chat-messages,
+#screen-chat > .suggestions,
 #screen-chat > .actionbar,
 #screen-chat > .inputrow { position: relative; z-index: 1; }
 
@@ -237,6 +318,18 @@ body {
   color: var(--act-color); font-style: italic; opacity: 0.95;
 }
 
+/* подсветка реплик (кнопка ✏️): у персонажа — тёплое золото, у тебя — бирюза */
+.msg .speech { border-radius: 5px; transition: background 0.15s ease; }
+.chat-messages.speech-on .msg.char .speech {
+  color: #ffd98a; font-weight: 600;
+  background: rgba(240, 185, 94, 0.10);
+}
+.chat-messages.speech-on .msg.user .speech {
+  color: #a8f0ff; font-weight: 600;
+  background: rgba(34, 211, 238, 0.14);
+}
+.chat-messages.speech-on .msg .speech.dash { padding-right: 3px; }
+
 .msg-img {
   align-self: flex-start; max-width: 88%;
   border-radius: 16px; overflow: hidden;
@@ -265,17 +358,23 @@ body {
 @keyframes blink { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
 
 .actionbar {
-  display: flex; gap: 8px; padding: 8px 14px 4px;
+  display: flex; gap: 6px; padding: 8px 14px 4px;
 }
 .action-btn {
   flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px;
-  padding: 8px 4px; cursor: pointer; font-size: 17px;
+  padding: 8px 2px; cursor: pointer; font-size: 16px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
   color: var(--text); transition: all 0.15s ease;
 }
-.action-btn span { font-size: 9.5px; font-weight: 700; letter-spacing: 0.4px; color: var(--muted); text-transform: uppercase; }
+.action-btn span { font-size: 9px; font-weight: 700; letter-spacing: 0.3px; color: var(--muted); text-transform: uppercase; }
 .action-btn:active { transform: scale(0.94); border-color: var(--neon); }
 .action-btn:disabled { opacity: 0.45; }
+.action-btn.on {
+  border-color: rgba(168, 85, 247, 0.75);
+  background: rgba(168, 85, 247, 0.16);
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.35);
+}
+.action-btn.on span { color: #d8b4fe; }
 
 .inputrow {
   display: flex; align-items: flex-end; gap: 10px;
@@ -369,6 +468,13 @@ option { background: #191233; color: var(--text); }
 .modal-actions { display: flex; gap: 10px; margin-top: 18px; }
 .modal-actions .btn { flex: 1; }
 
+/* просмотр фото альбома */
+.photo-card img#photo-full {
+  width: 100%; max-height: 62vh; object-fit: contain; border-radius: 14px;
+  background: var(--bg-2); display: block;
+}
+.photo-card .hint { margin-top: 10px; text-align: center; }
+
 .sec-title { margin-top: 22px; font-size: 13.5px; font-weight: 800; color: #c9a7ff; }
 .sec-danger { color: #fca5a5; }
 
@@ -401,6 +507,21 @@ option { background: #191233; color: var(--text); }
   display: flex; align-items: center; justify-content: center;
 }
 
+/* плитка «загрузить свою картинку» */
+.cover-item.upload {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; text-align: center;
+  border: 2px dashed rgba(168, 85, 247, 0.55);
+  background: rgba(168, 85, 247, 0.08);
+}
+.cover-item.upload:active { transform: scale(0.95); }
+.cover-item.upload .up-ico { font-size: 26px; }
+.cover-item.upload .up-txt {
+  font-size: 10.5px; font-weight: 700; color: var(--muted); line-height: 1.25;
+  padding: 0 6px;
+}
+.cover-item.upload:hover { border-color: var(--neon); }
+
 .hint {
   margin-top: 6px; font-size: 12px; color: var(--muted); line-height: 1.45;
 }
@@ -422,3 +543,98 @@ option { background: #191233; color: var(--text); }
 /* скроллбары */
 ::-webkit-scrollbar { width: 5px; }
 ::-webkit-scrollbar-thumb { background: rgba(168, 85, 247, 0.4); border-radius: 4px; }
+
+/* ==================== НОВОЕ: аплоад / подсказки / меню / сохранённое / темы ==================== */
+
+/* input загрузки: невидимый, но живой — <label for> открывает выбор файла
+   в любом WebView, где программный .click() заблокирован */
+#cover-upload {
+  position: absolute; width: 1px; height: 1px;
+  opacity: 0; overflow: hidden; pointer-events: none;
+}
+
+/* ---------- 💡 Варианты хода ---------- */
+
+.suggestions {
+  display: flex; gap: 8px; overflow-x: auto;
+  padding: 6px 14px 0; scrollbar-width: none;
+}
+.suggestions::-webkit-scrollbar { display: none; }
+
+.sug-chip {
+  flex-shrink: 0; max-width: 70%;
+  padding: 9px 14px; border-radius: 14px; cursor: pointer;
+  font-size: 13px; font-weight: 600; color: var(--text); text-align: left;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+.sug-chip:active { transform: scale(0.95); border-color: var(--neon); }
+.sug-chip::before { content: "💡 "; }
+
+/* ---------- ⭐ Сохранённое ---------- */
+
+.favs-list { display: flex; flex-direction: column; gap: 10px; }
+
+.fav-card {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 16px; padding: 12px 14px;
+  animation: pop 0.3s ease both;
+}
+.fav-head {
+  display: flex; justify-content: space-between; gap: 10px;
+  font-size: 11.5px; color: var(--muted); margin-bottom: 6px;
+}
+.fav-who { font-weight: 700; color: var(--text); }
+.fav-text {
+  font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+}
+.fav-del {
+  margin-top: 8px; border: none; cursor: pointer;
+  background: rgba(239, 68, 68, 0.12); color: #fca5a5;
+  font-size: 12px; font-weight: 700; padding: 6px 12px; border-radius: 10px;
+}
+
+/* ---------- Меню сообщения ---------- */
+
+.msg-preview {
+  font-size: 13px; line-height: 1.5; color: var(--muted);
+  background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 12px; margin-bottom: 12px;
+  white-space: pre-wrap; word-break: break-word;
+}
+.msg-menu { display: flex; flex-direction: column; gap: 8px; }
+
+/* ---------- Темы ---------- */
+
+.theme-row {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px;
+}
+.theme-swatch {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  cursor: pointer; padding: 10px 4px; border-radius: 14px;
+  background: var(--panel); border: 2px solid var(--border);
+  transition: border-color 0.15s ease;
+}
+.theme-swatch .sw {
+  width: 34px; height: 34px; border-radius: 50%;
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.4);
+}
+.theme-swatch small { font-size: 11px; font-weight: 700; color: var(--muted); }
+.theme-swatch.selected {
+  border-color: var(--neon);
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.4);
+}
+
+/* ---------- Переключатель авто-озвучки ---------- */
+
+.switch-row {
+  display: flex; align-items: center; gap: 12px;
+  margin: 10px 0 0; font-size: 14px; font-weight: 600; color: var(--text);
+}
+.switch-row input {
+  width: 22px; height: 22px; accent-color: var(--neon);
+  cursor: pointer; margin-top: 0;
+}
+
+#btn-import-char { margin-top: 10px; }

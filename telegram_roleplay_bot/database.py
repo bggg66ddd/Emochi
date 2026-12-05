@@ -5,7 +5,9 @@
 - messages      — история ролевых диалогов (пара user_id + character_id);
 - dialogs       — сюжетная летопись (summary) для пары user_id + character_id;
 - personas      — «кто я в ролевой» (/persona): имя, внешность, характер;
-- user_settings — активный персонаж, модель LLM, авто-озвучка.
+- user_settings — активный персонаж, модель LLM, авто-озвучка;
+- album         — «Альбом» (как в Emochi): фото сцен, сгенерированные в чатах;
+- favorites     — «Сохранённое»: сообщения, отмеченные ⭐ в чате.
 
 Все функции асинхронные. Используется одно постоянное соединение —
 aiosqlite сериализует операции внутри себя, поэтому фоновые задачи
@@ -65,6 +67,25 @@ CREATE TABLE IF NOT EXISTS user_settings (
     model TEXT,                        -- NULL → берётся LLM_MODEL из .env
     voice_enabled INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS album (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    url TEXT NOT NULL,                 -- ссылка на фото сцены (Pollinations)
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_album_user ON album (user_id, id);
+
+CREATE TABLE IF NOT EXISTS favorites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'assistant',
+    content TEXT NOT NULL,             -- текст сохранённого сообщения
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_fav_user ON favorites (user_id, id);
 """
 
 
@@ -74,13 +95,17 @@ async def init_db() -> None:
     _db.row_factory = aiosqlite.Row
     await _db.execute("PRAGMA journal_mode=WAL")
     await _db.executescript(SCHEMA)
-    # Миграция для баз, созданных старой версией (без колонки cover).
+    # Миграция для баз, созданных старой версией (без cover / raw_prompt).
     cur = await _db.execute("PRAGMA table_info(characters)")
     columns = {row[1] for row in await cur.fetchall()}
     await cur.close()
     if "cover" not in columns:
         await _db.execute(
             "ALTER TABLE characters ADD COLUMN cover TEXT NOT NULL DEFAULT ''"
+        )
+    if "raw_prompt" not in columns:
+        await _db.execute(
+            "ALTER TABLE characters ADD COLUMN raw_prompt TEXT NOT NULL DEFAULT ''"
         )
     # Привязать стартовым персонажам их обложки (idempotent: только пустые).
     for name, cover_file in SEED_COVERS.items():
@@ -136,13 +161,14 @@ async def add_character(
     cover: str = "",
     is_custom: bool = False,
     created_by: int = None,
+    raw_prompt: str = "",
 ) -> int:
     return await _execute(
         "INSERT INTO characters (name, fandom, system_prompt, appearance_prompt,"
-        " greeting, voice, cover, is_custom, created_by)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " greeting, voice, cover, is_custom, created_by, raw_prompt)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (name, fandom, system_prompt, appearance_prompt, greeting, voice,
-         cover, int(is_custom), created_by),
+         cover, int(is_custom), created_by, raw_prompt),
     )
 
 
@@ -151,6 +177,63 @@ async def set_cover(character_id: int, cover_file: str) -> None:
     await _execute(
         "UPDATE characters SET cover = ? WHERE id = ?", (cover_file, character_id)
     )
+
+
+# ------------------------------------------------------------------ альбом фото сцен
+
+async def add_album_image(user_id: int, character_id: int, url: str) -> int:
+    return await _execute(
+        "INSERT INTO album (user_id, character_id, url) VALUES (?, ?, ?)",
+        (user_id, character_id, url),
+    )
+
+
+async def list_album(user_id: int, limit: int = 200) -> list:
+    """Фотоальбом пользователя: картинки + имя/обложка персонажа."""
+    return await _fetchall(
+        "SELECT a.id, a.character_id, a.url, a.created_at,"
+        " c.name AS character_name, c.cover AS cover"
+        " FROM album a LEFT JOIN characters c ON c.id = a.character_id"
+        " WHERE a.user_id = ? ORDER BY a.id DESC LIMIT ?",
+        (user_id, limit),
+    )
+
+
+async def delete_album_image(user_id: int, image_id: int) -> bool:
+    cur = await _db.execute(
+        "DELETE FROM album WHERE id = ? AND user_id = ?", (image_id, user_id)
+    )
+    await _db.commit()
+    return cur.rowcount > 0
+
+
+# ------------------------------------------------------------------ сохранённые сообщения
+
+async def add_favorite(user_id: int, character_id: int, role: str, content: str) -> int:
+    return await _execute(
+        "INSERT INTO favorites (user_id, character_id, role, content)"
+        " VALUES (?, ?, ?, ?)",
+        (user_id, character_id, role, content),
+    )
+
+
+async def list_favorites(user_id: int, limit: int = 300) -> list:
+    """Сохранённые сообщения с именем и обложкой героя."""
+    return await _fetchall(
+        "SELECT f.id, f.character_id, f.role, f.content, f.created_at,"
+        " c.name AS character_name, c.cover AS cover"
+        " FROM favorites f LEFT JOIN characters c ON c.id = f.character_id"
+        " WHERE f.user_id = ? ORDER BY f.id DESC LIMIT ?",
+        (user_id, limit),
+    )
+
+
+async def delete_favorite(user_id: int, fav_id: int) -> bool:
+    cur = await _db.execute(
+        "DELETE FROM favorites WHERE id = ? AND user_id = ?", (fav_id, user_id)
+    )
+    await _db.commit()
+    return cur.rowcount > 0
 
 
 async def get_character(character_id: int):
@@ -241,6 +324,15 @@ async def delete_last_assistant_message(user_id: int, character_id: int) -> bool
     return True
 
 
+async def delete_user_message(user_id: int, message_id: int) -> bool:
+    """Удалить одно сообщение диалога (только своё — проверка по user_id)."""
+    cur = await _db.execute(
+        "DELETE FROM messages WHERE id = ? AND user_id = ?", (message_id, user_id)
+    )
+    await _db.commit()
+    return cur.rowcount > 0
+
+
 async def reset_dialog(user_id: int, character_id: int) -> None:
     """Сброс диалога и сюжетной летописи (/reset)."""
     await _execute(
@@ -320,3 +412,11 @@ async def toggle_voice(user_id: int) -> bool:
         (new_value, user_id),
     )
     return bool(new_value)
+
+
+async def set_voice_enabled(user_id: int, enabled: bool) -> None:
+    """Автоозвучка ответов (Mini App → Настройки)."""
+    await _execute(
+        "UPDATE user_settings SET voice_enabled = ? WHERE user_id = ?",
+        (1 if enabled else 0, user_id),
+    )
