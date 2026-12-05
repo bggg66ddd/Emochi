@@ -1,13 +1,16 @@
 """Бэкенд Mini App: aiohttp-сервер, работающий в одном процессе с ботом.
 
-Раздаёт статику webapp/ и обрабатывает API:
-  GET  /api/characters?filter=all|mine|<фандом> — каталог героев (с аватарками)
+Раздаёт статику webapp/ (вместе с папкой webapp/covers — реальные обложки)
+и обрабатывает API:
+  GET  /api/characters?filter=all|mine|<фандом> — каталог героев (с обложками)
+  GET  /api/covers                             — пул обложек для выбора
   GET  /api/history?character_id=N              — последние сообщения диалога
   POST /api/chat        {character_id, message | regenerate: true}
   POST /api/image       {character_id}  → URL картины сцены (Pollinations)
-  POST /api/voice       {character_id}  → audio/mpeg (edge-tts, только прямая речь)
+  POST /api/voice       {character_id}  → audio/mpeg (edge-tts + запасной Google)
   POST /api/reset       {character_id}
-  POST /api/new_character {name, fandom, prompt, appearance, greeting, voice}
+  POST /api/new_character {name, fandom, prompt, appearance, greeting, voice, cover}
+  POST /api/cover       {character_id, cover} — сменить обложку своего героя
   GET/POST /api/persona — персона {{user}}
   GET/POST /api/model   — текущая модель OpenRouter и список доступных
   GET  /api/health      — проверка живости (для Render, без авторизации)
@@ -20,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 
 from aiohttp import web
 
@@ -32,6 +36,10 @@ from webauth import validate_init_data
 logger = logging.getLogger(__name__)
 
 WEBAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
+COVERS_DIR = os.path.join(WEBAPP_DIR, "covers")
+
+# Допустимое имя файла обложки (безопасность: никакого пути вглубь).
+COVER_FILE_RE = re.compile(r"^[\wа-яёА-ЯЁ-]+\.(jpg|jpeg|png)$", re.IGNORECASE)
 
 # Голоса из выпадающего списка конструктора героев
 VOICE_CHOICES = [
@@ -88,18 +96,46 @@ async def read_json(request: web.Request) -> dict:
 #  Хелперы домена
 # ============================================================
 
+def list_cover_files() -> list:
+    """Все обложки из webapp/covers (для пикера в конструкторе героев)."""
+    if not os.path.isdir(COVERS_DIR):
+        return []
+    files = [
+        f for f in sorted(os.listdir(COVERS_DIR))
+        if COVER_FILE_RE.match(f)
+    ]
+    return [{"file": f, "url": f"/static/covers/{f}"} for f in files]
+
+
+def cover_avatar_url(cover: str) -> str:
+    """URL обложки персонажа, если файл валиден и лежит в covers/,
+    иначе пустая строка (вызывающий код вернётся к Pollinations)."""
+    cover = (cover or "").strip().replace("\\", "/").split("/")[-1]
+    if cover and COVER_FILE_RE.match(cover) and os.path.exists(
+        os.path.join(COVERS_DIR, cover)
+    ):
+        return f"/static/covers/{cover}"
+    return ""
+
+
 def character_to_json(character) -> dict:
-    """Карточка героя для каталога Mini App."""
+    """Карточка героя для каталога Mini App. Обложка берётся из локального
+    файла webapp/covers (реальный арт); если её нет — генерируется по
+    внешности через Pollinations."""
+    avatar_url = cover_avatar_url(character["cover"]) if "cover" in character.keys() else ""
+    if not avatar_url:
+        avatar_url = services.build_scene_image_url(
+            character["appearance_prompt"], seed=character["id"]
+        )
     return {
         "id": character["id"],
         "name": character["name"],
         "fandom": character["fandom"],
         "greeting": character["greeting"],
         "voice": character["voice"],
+        "cover": character["cover"] if "cover" in character.keys() else "",
         "is_custom": bool(character["is_custom"]),
-        "avatar_url": services.build_scene_image_url(
-            character["appearance_prompt"], seed=character["id"]
-        ),
+        "avatar_url": avatar_url,
     }
 
 
@@ -233,7 +269,11 @@ async def api_voice(request: web.Request) -> web.Response:
         return json_error(422, str(exc))
     except Exception as exc:  # noqa: BLE001
         logger.warning("Ошибка озвучки: %s", exc)
-        return json_error(502, "Сервис озвучки не ответил, попробуй позже")
+        return json_error(
+            502,
+            f"Озвучка недоступна: {type(exc).__name__}. "
+            "Запасной синтез тоже не ответил — проверь интернет и попробуй ещё раз.",
+        )
     try:
         with open(path, "rb") as f:
             audio = f.read()
@@ -254,6 +294,11 @@ async def api_reset(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def api_covers(request: web.Request) -> web.Response:
+    """Пул обложек (webapp/covers) для пикера в конструкторе героев."""
+    return web.json_response({"covers": list_cover_files()})
+
+
 async def api_new_character(request: web.Request) -> web.Response:
     user_id = request["user"]["user_id"]
     data = await read_json(request)
@@ -263,6 +308,9 @@ async def api_new_character(request: web.Request) -> web.Response:
     appearance = (data.get("appearance") or "").strip()[:900]
     greeting = (data.get("greeting") or "").strip()[:2000]
     voice = data.get("voice") if data.get("voice") in services.VOICE_PRESETS else "male"
+    # Обложка: только файл из разрешённого пула (защита от подстановки пути).
+    cover = cover_avatar_url(data.get("cover") or "")
+    cover = os.path.basename(cover) if cover else ""
 
     if len(name) < 2:
         return json_error(400, "Имя должно быть не короче 2 символов")
@@ -284,11 +332,28 @@ async def api_new_character(request: web.Request) -> web.Response:
         )[:900],
         greeting=greeting,
         voice=voice,
+        cover=cover,
         is_custom=True,
         created_by=user_id,
     )
     await db.set_current_character(user_id, character_id)
     character = await db.get_character(character_id)
+    return web.json_response({"character": character_to_json(character)})
+
+
+async def api_cover(request: web.Request) -> web.Response:
+    """Смена обложки СВОЕГО героя (карточку чужого менять нельзя)."""
+    user_id = request["user"]["user_id"]
+    character, data = await load_character(request)
+    if not character:
+        return json_error(404, "Персонаж не найден")
+    if not character["is_custom"] or character["created_by"] != user_id:
+        return json_error(403, "Менять обложку можно только у своих героев")
+    cover = cover_avatar_url(data.get("cover") or "")
+    cover = os.path.basename(cover) if cover else ""
+    await db.set_cover(character["id"], cover)
+    character = await db.get_character(character["id"])
+    # Обновим карточку в состоянии каталога на фронте
     return web.json_response({"character": character_to_json(character)})
 
 
@@ -349,12 +414,14 @@ def create_app() -> web.Application:
     app.router.add_static("/static/", WEBAPP_DIR)
 
     app.router.add_get("/api/characters", api_characters)
+    app.router.add_get("/api/covers", api_covers)
     app.router.add_get("/api/history", api_history)
     app.router.add_post("/api/chat", api_chat)
     app.router.add_post("/api/image", api_image)
     app.router.add_post("/api/voice", api_voice)
     app.router.add_post("/api/reset", api_reset)
     app.router.add_post("/api/new_character", api_new_character)
+    app.router.add_post("/api/cover", api_cover)
     app.router.add_get("/api/persona", api_persona_get)
     app.router.add_post("/api/persona", api_persona_post)
     app.router.add_get("/api/model", api_model_get)

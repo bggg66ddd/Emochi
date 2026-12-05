@@ -14,6 +14,7 @@ aiosqlite сериализует операции внутри себя, поэ�
 import aiosqlite
 
 from config import DB_PATH
+from seed_data import SEED_COVERS
 
 _db: aiosqlite.Connection = None  # type: ignore[assignment]
 
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS characters (
     appearance_prompt TEXT NOT NULL DEFAULT '',
     greeting TEXT NOT NULL DEFAULT '',
     voice TEXT NOT NULL DEFAULT 'ru-RU-DmitryNeural',
+    cover TEXT NOT NULL DEFAULT '',
     is_custom INTEGER NOT NULL DEFAULT 0,
     created_by INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -72,6 +74,21 @@ async def init_db() -> None:
     _db.row_factory = aiosqlite.Row
     await _db.execute("PRAGMA journal_mode=WAL")
     await _db.executescript(SCHEMA)
+    # Миграция для баз, созданных старой версией (без колонки cover).
+    cur = await _db.execute("PRAGMA table_info(characters)")
+    columns = {row[1] for row in await cur.fetchall()}
+    await cur.close()
+    if "cover" not in columns:
+        await _db.execute(
+            "ALTER TABLE characters ADD COLUMN cover TEXT NOT NULL DEFAULT ''"
+        )
+    # Привязать стартовым персонажам их обложки (idempotent: только пустые).
+    for name, cover_file in SEED_COVERS.items():
+        await _db.execute(
+            "UPDATE characters SET cover = ? WHERE name = ?"
+            " AND (cover IS NULL OR cover = '')",
+            (cover_file, name),
+        )
     await _db.commit()
 
 
@@ -116,14 +133,23 @@ async def add_character(
     appearance_prompt: str = "",
     greeting: str = "",
     voice: str = "ru-RU-DmitryNeural",
+    cover: str = "",
     is_custom: bool = False,
     created_by: int = None,
 ) -> int:
     return await _execute(
         "INSERT INTO characters (name, fandom, system_prompt, appearance_prompt,"
-        " greeting, voice, is_custom, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " greeting, voice, cover, is_custom, created_by)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (name, fandom, system_prompt, appearance_prompt, greeting, voice,
-         int(is_custom), created_by),
+         cover, int(is_custom), created_by),
+    )
+
+
+async def set_cover(character_id: int, cover_file: str) -> None:
+    """Обновить обложку персонажа (имя файла из webapp/covers)."""
+    await _execute(
+        "UPDATE characters SET cover = ? WHERE id = ?", (cover_file, character_id)
     )
 
 

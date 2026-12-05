@@ -6,8 +6,9 @@
 - сжатие старых сообщений в сюжетную летопись (долгосрочная память);
 - умная разбивка длинных ответов на несколько сообщений Telegram;
 - генерация картинок сцен (Pollinations.ai, бесплатно);
-- озвучка прямой речи (edge-tts): перед синтезом вырезается всё, что
-  заключено в *звёздочки*.
+- озвучка прямой речи: edge-tts с автоматическим запасным сервисом
+  Google Translate TTS; перед синтезом вырезается всё, что заключено
+  в *звёздочках*.
 """
 import asyncio
 import logging
@@ -282,7 +283,8 @@ async def generate_scene_image(appearance_prompt: str) -> bytes:
 
 
 # ============================================================
-#  Озвучка: edge-tts (только прямая речь)
+#  Озвучка: edge-tts (Microsoft) + запасной сервис Google,
+#  только прямая речь
 # ============================================================
 
 # Голосовые пресеты из Mini App: Мужской / Женский / Глубокий / Звонкий.
@@ -329,8 +331,79 @@ def trim_for_tts(text: str, limit: int = 3800) -> str:
     return cut.strip()
 
 
+async def _edge_tts_bytes(speech: str, voice_key: str) -> bytes:
+    """Синтез через edge-tts (Microsoft). При сбое сервис возвращает ошибку —
+    звонящий код переходит на запасной провайдер."""
+    preset = resolve_voice(voice_key)
+    last_error = None
+    for attempt in (1, 2):  # вторая попытка лечит разовые «затыки» сети
+        tmp_path = os.path.join(
+            tempfile.gettempdir(), f"rp_voice_{int(time.time() * 1000)}.mp3"
+        )
+        try:
+            communicate = edge_tts.Communicate(
+                speech, preset["voice"], pitch=preset["pitch"]
+            )
+            await asyncio.wait_for(communicate.save(tmp_path), timeout=90)
+            with open(tmp_path, "rb") as f:
+                audio = f.read()
+            if len(audio) > 1000:
+                return audio
+            last_error = RuntimeError("edge-tts вернул пустой файл")
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            logger.warning("edge-tts попытка %d не удалась: %s", attempt, exc)
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        await asyncio.sleep(1)
+    raise last_error or RuntimeError("edge-tts недоступен")
+
+
+def _split_for_google(text: str, limit: int = 190) -> list:
+    """Режет текст на куски ≤ limit символов по границам слов
+    (лимит Google Translate TTS)."""
+    words, chunks, current = text.split(), [], ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _google_tts_bytes(speech: str) -> bytes:
+    """Запасной синтез через публичный Google Translate TTS (без ключа).
+    Текст режется на куски ≤190 символов, mp3-потоки склеиваются."""
+    timeout = aiohttp.ClientTimeout(total=30)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    audio = b""
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for chunk in _split_for_google(speech):
+            async with session.get(
+                "https://translate.google.com/translate_tts",
+                params={"ie": "UTF-8", "q": chunk, "tl": "ru", "client": "tw-ob"},
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Google TTS ответил {response.status}")
+                audio += await response.read()
+    if len(audio) < 1000:
+        raise RuntimeError("Google TTS вернул пустой файл")
+    return audio
+
+
 async def synthesize_voice(text: str, voice_key: str, out_path: str = None) -> str:
-    """Синтезирует речь edge-tts и возвращает путь к mp3-файлу."""
+    """Синтезирует озвучку прямой речи и возвращает путь к mp3-файлу.
+
+    Основной движок — edge-tts; если Microsoft недоступен (сеть провайдера,
+    устаревшая библиотека, блокировки), автоматически включается запасной
+    сервис Google Translate TTS."""
     speech = extract_direct_speech(text)
     if not speech:
         raise ValueError("В ответе нет прямой речи для озвучки")
@@ -339,9 +412,13 @@ async def synthesize_voice(text: str, voice_key: str, out_path: str = None) -> s
         out_path = os.path.join(
             tempfile.gettempdir(), f"rp_voice_{int(time.time() * 1000)}.mp3"
         )
-    preset = resolve_voice(voice_key)
-    communicate = edge_tts.Communicate(
-        speech, preset["voice"], pitch=preset["pitch"]
-    )
-    await communicate.save(out_path)
+
+    try:
+        audio = await _edge_tts_bytes(speech, voice_key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("edge-tts недоступен (%s), включаю запасной Google TTS", exc)
+        audio = await _google_tts_bytes(speech)
+
+    with open(out_path, "wb") as f:
+        f.write(audio)
     return out_path

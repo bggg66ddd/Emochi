@@ -36,6 +36,10 @@
         <button class="icon-btn" data-close="modal-create">✕</button>
       </div>
       <form id="form-create" autocomplete="off">
+        <label>🖼 Обложка героя <small>(выбери арт из галереи — иначе сгенерируем по внешности)</small>
+          <div class="cover-grid" id="cover-grid-create"></div>
+        </label>
+        <input type="hidden" id="c-cover" value="">
         <label>Имя персонажа
           <input type="text" id="c-name" maxlength="64" placeholder="Например: Кай, принц бури" required>
         </label>
@@ -72,6 +76,8 @@
 
   <!-- ==================== ЭКРАН 3: РОЛЕВОЙ ЧАТ ==================== -->
   <section id="screen-chat" class="screen">
+    <div class="chat-wallpaper" id="chat-wallpaper"></div>
+    <div class="chat-wallpaper-overlay"></div>
     <header class="chat-header">
       <button class="icon-btn" id="btn-back">←</button>
       <img class="chat-avatar" id="chat-avatar" src="" alt="">
@@ -119,6 +125,12 @@
         <textarea id="p-personality" rows="2" maxlength="500" placeholder="Какой ты в ролевой"></textarea>
       </label>
       <button class="btn ghost wide" id="btn-save-persona">💾 Сохранить персону</button>
+
+      <div id="cover-settings-block" class="hidden">
+        <h3 class="sec-title">🖼 Обложка героя</h3>
+        <p class="hint">Менять обложку можно только у своих героев. Выбери арт — он обновится сразу.</p>
+        <div class="cover-grid" id="cover-grid-settings"></div>
+      </div>
 
       <h3 class="sec-title sec-danger">🗑 Опасная зона</h3>
       <button class="btn danger wide" id="btn-reset">Сбросить чат и летопись</button>

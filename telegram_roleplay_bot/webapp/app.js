@@ -36,12 +36,19 @@ async function api(path, opts = {}) {
     },
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
+  if (!res.ok) {
+    // Ошибку сервера показываем как есть (в т.ч. текст про озвучку)
+    let msg = `Ошибка ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data && data.error) msg = data.error;
+    } catch (e) {}
+    throw new Error(msg);
+  }
   if (res.headers.get("content-type")?.includes("audio")) {
-    if (!res.ok) throw new Error("Сервис озвучки не ответил");
     return await res.blob();
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Ошибка ${res.status}`);
   return data;
 }
 
@@ -85,7 +92,38 @@ const state = {
   currentChar: null,
   voiceChoices: [],
   lastVoiceUrl: null,
+  covers: null,            // пул обложек (ленивая загрузка /api/covers)
+  pickedCover: "",         // выбранная обложка в конструкторе
 };
+
+/* ---------- Пул обложек (реальный арт из webapp/covers) ---------- */
+
+async function ensureCovers() {
+  if (state.covers) return state.covers;
+  const data = await api("/api/covers");
+  state.covers = data.covers || [];
+  return state.covers;
+}
+
+function buildCoverGrid(containerId, selectedFile, onPick) {
+  const box = $(containerId);
+  if (!state.covers.length) {
+    box.innerHTML = '<p class="hint">Обложки не найдены (папка webapp/covers пуста)</p>';
+    return;
+  }
+  box.innerHTML = state.covers.map((c) => `
+    <div class="cover-item ${c.file === selectedFile ? "selected" : ""}" data-file="${escapeHtml(c.file)}">
+      <img loading="lazy" src="${escapeHtml(c.url)}" alt="обложка">
+    </div>`).join("");
+  box.querySelectorAll(".cover-item").forEach((el) => {
+    el.onclick = () => {
+      haptic();
+      box.querySelectorAll(".cover-item").forEach((x) => x.classList.remove("selected"));
+      el.classList.add("selected");
+      onPick(el.dataset.file);
+    };
+  });
+}
 
 /* ============================================================
    ЭКРАН 1: КАТАЛОГ
@@ -151,7 +189,21 @@ async function loadCatalog() {
    ЭКРАН 2: КОНСТРУКТОР ГЕРОЯ
    ============================================================ */
 
-$("btn-create").onclick = () => { haptic("medium"); openModal("modal-create"); };
+$("btn-create").onclick = async () => {
+  haptic("medium");
+  openModal("modal-create");
+  try {
+    await ensureCovers();
+    state.pickedCover = "";
+    $("c-cover").value = "";
+    buildCoverGrid("cover-grid-create", "", (file) => {
+      state.pickedCover = file;
+      $("c-cover").value = file;
+    });
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
 
 $("form-create").onsubmit = async (ev) => {
   ev.preventDefault();
@@ -166,10 +218,13 @@ $("form-create").onsubmit = async (ev) => {
       appearance: $("c-appearance").value.trim(),
       greeting: $("c-greeting").value.trim(),
       voice: $("c-voice").value,
+      cover: $("c-cover").value,
     };
     const data = await api("/api/new_character", { method: "POST", body });
     closeModal("modal-create");
     $("form-create").reset();
+    $("c-cover").value = "";
+    state.pickedCover = "";
     haptic("success");
     toast(`✅ Герой «${data.character.name}» создан!`);
     await loadCatalog();
@@ -189,10 +244,19 @@ $("form-create").onsubmit = async (ev) => {
    ЭКРАН 3: РОЛЕВОЙ ЧАТ
    ============================================================ */
 
+/* {{user}}/{{char}} → реальные имена (как в Telegram-версии) */
+function rpVars(text) {
+  const user = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || null;
+  const userName = (user && (user.first_name || user.username)) || "Путник";
+  return String(text)
+    .replace(/\{\{user\}\}/gi, userName)
+    .replace(/\{\{char\}\}/gi, state.currentChar ? state.currentChar.name : "Персонаж");
+}
+
 function addBubble(role, content, asHtml = false) {
   const div = document.createElement("div");
   div.className = `msg ${role}`;
-  div.innerHTML = asHtml ? content : formatRp(content);
+  div.innerHTML = asHtml ? content : formatRp(rpVars(content));
   $("chat-messages").appendChild(div);
   scrollChat();
   return div;
@@ -251,14 +315,20 @@ function showUserChip() {
   }
 }
 
+function applyCharVisual(c) {
+  $("chat-avatar").src = c.avatar_url;
+  $("chat-name").textContent = c.name;
+  $("chat-fandom").textContent = c.fandom;
+  $("chat-wallpaper").style.backgroundImage =
+    c.avatar_url ? `url("${c.avatar_url}")` : "none";
+}
+
 async function openChat(characterId) {
   const c = state.characters.find((x) => x.id === characterId);
   if (!c) return;
   state.currentChar = c;
   haptic("medium");
-  $("chat-avatar").src = c.avatar_url;
-  $("chat-name").textContent = c.name;
-  $("chat-fandom").textContent = c.fandom;
+  applyCharVisual(c);
   showScreen("screen-chat");
   renderHistory([]);
   addTyping();
@@ -396,7 +466,41 @@ $("btn-settings").onclick = async () => {
   } catch (e) {
     toast(e.message, true);
   }
+  /* Обложка меняется только у своих героев */
+  const block = $("cover-settings-block");
+  if (state.currentChar.is_custom) {
+    block.classList.remove("hidden");
+    try {
+      await ensureCovers();
+      buildCoverGrid("cover-grid-settings", state.currentChar.cover, changeCover);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  } else {
+    block.classList.add("hidden");
+  }
 };
+
+async function changeCover(file) {
+  if (!state.currentChar) return;
+  try {
+    const data = await api("/api/cover", {
+      method: "POST",
+      body: { character_id: state.currentChar.id, cover: file },
+    });
+    const updated = data.character;
+    const idx = state.characters.findIndex((x) => x.id === updated.id);
+    if (idx >= 0) state.characters[idx] = updated;
+    state.currentChar = updated;
+    applyCharVisual(updated);
+    renderGrid();
+    haptic("success");
+    toast("🖼 Обложка обновлена");
+  } catch (e) {
+    haptic("error");
+    toast(e.message, true);
+  }
+}
 
 $("sel-model").onchange = async () => {
   try {
