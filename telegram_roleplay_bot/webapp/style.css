@@ -638,3 +638,99 @@ option { background: #191233; color: var(--text); }
 }
 
 #btn-import-char { margin-top: 10px; }
+
+/* ==================== v3: близость / недавние / сцены / голос / поиск ==================== */
+
+/* ---------- ❤️ бейдж близости в шапке чата ---------- */
+
+.affinity {
+  flex-shrink: 0;
+  padding: 5px 10px; border-radius: 12px;
+  font-size: 12px; font-weight: 800; color: #ffc9d5;
+  background: rgba(236, 72, 153, 0.14);
+  border: 1px solid rgba(236, 72, 153, 0.4);
+  animation: pop 0.3s ease both;
+}
+
+/* ---------- 📜 недавние чаты (горизонтальная лента) ---------- */
+
+#recent-block { margin: 4px 0 14px; }
+.recent-row {
+  display: flex; gap: 10px; overflow-x: auto;
+  padding: 4px 14px 8px; scrollbar-width: none;
+}
+.recent-row::-webkit-scrollbar { display: none; }
+
+.recent-card {
+  flex-shrink: 0; width: 150px; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 16px; padding: 10px;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+  animation: pop 0.3s ease both;
+}
+.recent-card:active { transform: scale(0.95); border-color: var(--neon); }
+.recent-card img {
+  width: 100%; height: 84px; object-fit: cover; border-radius: 12px;
+}
+.rc-name {
+  margin-top: 7px; font-size: 13px; font-weight: 800;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rc-snippet {
+  margin-top: 3px; font-size: 11px; line-height: 1.4; color: var(--muted);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* ---------- 🎬 сцена-пузырь (сюжетный твист) ---------- */
+
+.msg.scene {
+  align-self: center; max-width: 92%;
+  background: rgba(168, 85, 247, 0.10);
+  border: 1px dashed rgba(168, 85, 247, 0.55);
+  border-radius: 16px; padding: 12px 15px;
+  font-size: 13.5px; color: #e5d5ff;
+  box-shadow: 0 0 18px rgba(168, 85, 247, 0.18);
+}
+.msg.scene::before {
+  content: "🎬 СЮЖЕТНЫЙ ПОВОРОТ";
+  display: block; margin-bottom: 6px;
+  font-size: 9.5px; font-weight: 800; letter-spacing: 1px;
+  color: var(--neon);
+}
+
+/* ---------- ❤️ блок близости в настройках ---------- */
+
+.affinity-line { font-size: 14px; font-weight: 800; margin: 4px 0 8px; }
+.affinity-bar {
+  height: 10px; border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border); overflow: hidden;
+}
+.affinity-fill {
+  height: 100%; width: 4%;
+  background: var(--grad);
+  border-radius: 6px; transition: width 0.4s ease;
+}
+
+/* ---------- 🎙 выбор голоса для героя ---------- */
+
+.voice-chips { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+.voice-chip {
+  padding: 10px 6px; border-radius: 12px; cursor: pointer;
+  font-size: 13px; font-weight: 700; color: var(--text);
+  background: var(--panel); border: 2px solid var(--border);
+  transition: border-color 0.15s ease;
+}
+.voice-chip.selected { border-color: var(--neon); box-shadow: var(--glow); }
+
+/* ---------- 🔍 поиск по чату ---------- */
+
+.search-row { display: flex; gap: 8px; margin-bottom: 12px; }
+.search-row input { flex: 1; }
+.search-results { max-height: 46vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.search-hit {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; padding: 10px 12px;
+}
+.search-hit .fav-text { font-size: 13.5px; }

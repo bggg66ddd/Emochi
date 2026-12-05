@@ -8,8 +8,14 @@
   GET  /api/album                              — «Альбом» (фото сцен из чатов)
   DELETE /api/album?id=N                       — убрать фото из альбома
   GET  /api/history?character_id=N              — последние сообщения диалога
-  POST /api/chat        {character_id, message | regenerate: true}
+  POST /api/chat        {character_id, message | regenerate: true | continue: true}
                          → {reply, suggestions, reply_id, user_message_id}
+  GET  /api/affinity?character_id=N            — ❤️ близость (очки/уровень/прогресс)
+  GET/POST /api/voice_pref                     — 🎙 голос для любого героя
+  GET  /api/recent                             — 📜 «Продолжить истории»
+  GET  /api/search?character_id&q=             — 🔍 поиск по диалогу
+  GET  /api/export?character_id=N              — 📤 выгрузка диалога в TXT
+  POST /api/twist       {character_id}         — 🎲 сюжетный поворот («режиссёр»)
   POST /api/image       {character_id}  → URL картины сцены (Pollinations)
   POST /api/voice       {character_id}  → audio/mpeg (edge-tts + запасной Google)
   GET  /api/album                              — «Альбом» (фото сцен из чатов)
@@ -39,7 +45,6 @@ from aiohttp import web
 
 import config
 import database as db
-import seed_data
 import services
 from webauth import validate_init_data
 
@@ -252,8 +257,13 @@ async def api_chat(request: web.Request) -> web.Response:
 
     # Режим «перегенерировать»: убираем последний ответ персонажа.
     user_message_id = None
+    extra_user = None
     if data.get("regenerate"):
         await db.delete_last_assistant_message(user_id, character["id"])
+    elif data.get("continue"):
+        # ⏩ «Продолжить сцену»: герой играет дальше без хода пользователя.
+        extra_user = ("(Продолжи сцену самостоятельно: двигай сюжет дальше, "
+                      "не задавая собеседнику прямых вопросов о действиях.)")
     else:
         message = (data.get("message") or "").strip()
         if not message:
@@ -261,10 +271,11 @@ async def api_chat(request: web.Request) -> web.Response:
         if len(message) > 4000:
             message = message[:4000]
         user_message_id = await db.add_message(user_id, character["id"], "user", message)
+        await db.add_affinity(user_id, character["id"], 2)   # ❤️ близость за ход
 
     try:
         reply, reply_id, suggestions = await services.roleplay_reply(
-            user_id, character, persona, model
+            user_id, character, persona, model, extra_user=extra_user
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("LLM ошибка (webapp): %s", exc)
@@ -278,6 +289,142 @@ async def api_chat(request: web.Request) -> web.Response:
         "user_message_id": user_message_id,
         "suggestions": suggestions,
         "model": model,
+    })
+
+
+async def api_affinity(request: web.Request) -> web.Response:
+    """❤️ Близость с героем: очки, уровень, прогресс, статистика чата."""
+    user_id = request["user"]["user_id"]
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    character = await db.get_character(character_id) if character_id else None
+    if not character:
+        return json_error(404, "Персонаж не найден")
+    info = await db.get_affinity(user_id, character_id)
+    return web.json_response(info)
+
+
+async def api_voice_pref(request: web.Request) -> web.Response:
+    """🎙 Свой голос для ЛЮБОГО героя (даже встроенного).
+    GET  — голос из query (?character_id=N);
+    POST — {character_id, voice} в теле (как шлёт клиент)."""
+    user_id = request["user"]["user_id"]
+    if request.method == "POST":
+        data = await read_json(request)
+        try:
+            character_id = int(data.get("character_id") or 0)
+        except (TypeError, ValueError):
+            return json_error(400, "Некорректный character_id")
+        voice = data.get("voice")
+        if voice not in [v["value"] for v in VOICE_CHOICES]:
+            return json_error(400, "Неизвестный голос")
+        if not character_id:
+            return json_error(400, "Некорректный character_id")
+        await db.set_voice_pref(user_id, character_id, voice)
+        return web.json_response({"ok": True, "voice": voice})
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    return web.json_response({
+        "voice": await db.get_voice_pref(user_id, character_id),
+        "choices": VOICE_CHOICES,
+    })
+
+
+async def api_recent(request: web.Request) -> web.Response:
+    """📜 «Продолжить истории»: последние чаты пользователя."""
+    user_id = request["user"]["user_id"]
+    rows = await db.list_recent_dialogs(user_id, limit=6)
+    items = []
+    for r in rows:
+        snippet = " ".join(str(r["content"]).split())[:90]
+        items.append({
+            "character_id": r["character_id"],
+            "character_name": r["character_name"] or "Герой",
+            "avatar_url": cover_avatar_url(r["cover"]) if r["cover"] else "",
+            "role": r["role"],
+            "snippet": snippet,
+            "created_at": r["created_at"],
+        })
+    return web.json_response({"items": items})
+
+
+async def api_search(request: web.Request) -> web.Response:
+    """🔍 Поиск по сообщениям текущего диалога."""
+    user_id = request["user"]["user_id"]
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    q = (request.query.get("q") or "").strip()
+    if len(q) < 2:
+        return json_error(400, "Введи минимум 2 символа")
+    rows = await db.search_messages(user_id, character_id, q)
+    return web.json_response({
+        "items": [{"id": r["id"], "role": r["role"], "content": r["content"],
+                   "created_at": r["created_at"]} for r in rows],
+    })
+
+
+async def api_export(request: web.Request) -> web.Response:
+    """📤 Экспорт диалога в текстовый файл (скачивается из чата)."""
+    user_id = request["user"]["user_id"]
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    character = await db.get_character(character_id) if character_id else None
+    if not character:
+        return json_error(404, "Персонаж не найден")
+    if character["is_custom"] and character["created_by"] not in (user_id, None):
+        return json_error(403, "Это не твой герой")
+    rows = await db.get_recent_messages(user_id, character_id, 200)
+    summary = await db.get_summary(user_id, character_id)
+    lines = [
+        "🎭 РОЛЕВОЙ ДИАЛОГ — " + character["name"] + " (" + character["fandom"] + ")",
+        "Экспорт из Telegram Roleplay Mini App · " + time.strftime("%Y-%m-%d %H:%M"),
+        "=" * 50,
+    ]
+    if summary:
+        lines += ["📜 ЛЕТОПИСЬ:", summary, "-" * 50]
+    who = {"user": "Ты", "assistant": character["name"], "scene": "🎬 Сюжет"}
+    for m in rows:
+        stamp = (m["created_at"] or "")[:16]
+        lines.append(f"\n[{stamp}] {who.get(m['role'], m['role'])}:")
+        lines.append(m["content"])
+    body = "\n".join(lines)
+    return web.Response(
+        text=body,
+        content_type="text/plain",
+        charset="utf-8",
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="roleplay_{character_id}.txt"'
+        },
+    )
+
+
+async def api_twist(request: web.Request) -> web.Response:
+    """🎲 Сюжетный твист: «режиссёр» вносит поворот в текущую сцену."""
+    user_id = request["user"]["user_id"]
+    character, _ = await load_character(request)
+    if not character:
+        return json_error(404, "Персонаж не найден")
+    persona = await db.get_persona(user_id)
+    settings = await db.get_settings(user_id)
+    model = settings["model"] or config.LLM_MODEL
+    try:
+        twist_id = await services.generate_twist(user_id, character, persona, model)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Твист не удался: %s", exc)
+        return json_error(502, "Модели недоступны — попробуй позже")
+    twist_row = await db.get_message_by_id(twist_id)
+    return web.json_response({
+        "id": twist_id,
+        "text": twist_row["content"] if twist_row else "",
     })
 
 
@@ -383,9 +530,11 @@ async def api_voice(request: web.Request) -> web.Response:
     last = await db.get_last_message(user_id, character["id"], role="assistant")
     if not last:
         return json_error(404, "Пока нечего озвучивать")
+    # Голос, выбранный пользователем в настройках, важнее голоса героя.
+    voice = await db.get_voice_pref(user_id, character["id"]) or character["voice"]
     try:
         path = await services.synthesize_voice(
-            last["content"], character["voice"], character["name"]
+            last["content"], voice, character["name"]
         )
     except ValueError as exc:
         return json_error(422, str(exc))
@@ -614,6 +763,13 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/album", api_album_delete)
     app.router.add_get("/api/history", api_history)
     app.router.add_post("/api/chat", api_chat)
+    app.router.add_get("/api/affinity", api_affinity)
+    app.router.add_get("/api/voice_pref", api_voice_pref)
+    app.router.add_post("/api/voice_pref", api_voice_pref)
+    app.router.add_get("/api/recent", api_recent)
+    app.router.add_get("/api/search", api_search)
+    app.router.add_get("/api/export", api_export)
+    app.router.add_post("/api/twist", api_twist)
     app.router.add_post("/api/image", api_image)
     app.router.add_post("/api/voice", api_voice)
     app.router.add_post("/api/reset", api_reset)

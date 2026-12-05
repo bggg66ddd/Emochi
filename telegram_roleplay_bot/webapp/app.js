@@ -103,6 +103,8 @@ const state = {
   covers: null,            // пул обложек (ленивая загрузка /api/covers)
   pickedCover: "",         // выбранная обложка в конструкторе
   prefs: { voice_enabled: false },   // авто-озвучка (сервер)
+  affinity: null,          // ❤️ близость с текущим героем
+  lastAffinityLevel: undefined,      // для тоста «новый уровень»
 };
 
 /* ---------- Темы оформления (как «Тема» в Emochi) ---------- */
@@ -290,6 +292,30 @@ async function loadCatalog() {
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+/* ---------- 📜 «Продолжить истории»: последние чаты ---------- */
+
+async function renderRecent() {
+  const block = $("recent-block");
+  try {
+    const data = await api("/api/recent");
+    const items = data.items || [];
+    if (!items.length) {
+      block.classList.add("hidden");
+      return;
+    }
+    block.classList.remove("hidden");
+    $("recent-row").innerHTML = items.map((it) => `
+      <div class="recent-card" data-id="${it.character_id}">
+        <img loading="lazy" src="${escapeHtml(it.avatar_url || "")}" alt="">
+        <div class="rc-name">${escapeHtml(it.character_name)}</div>
+        <div class="rc-snippet">${it.role === "user" ? "👤" : it.role === "scene" ? "🎬" : "🎭"} ${escapeHtml(it.snippet || "…")}</div>
+      </div>`).join("");
+    $("recent-row").querySelectorAll(".recent-card").forEach((el) => {
+      el.onclick = () => { haptic(); openChat(Number(el.dataset.id)); };
+    });
+  } catch (e) { /* недавние — не критичны */ }
 }
 
 /* ============================================================
@@ -550,8 +576,10 @@ function scrollChat() {
 function renderHistory(messages) {
   const box = $("chat-messages");
   box.innerHTML = "";
-  messages.forEach((m) =>
-    addBubble(m.role === "user" ? "user" : "char", m.content, m.id));
+  messages.forEach((m) => {
+    const role = m.role === "user" ? "user" : m.role === "scene" ? "scene" : "char";
+    addBubble(role, m.content, m.id);
+  });
 }
 
 function showUserChip() {
@@ -579,11 +607,17 @@ async function openChat(characterId) {
   const c = state.characters.find((x) => x.id === characterId);
   if (!c) return;
   state.currentChar = c;
+  state.affinity = null;
+  state.lastAffinityLevel = undefined;
   haptic("medium");
   applyCharVisual(c);
   showScreen("screen-chat");
   renderHistory([]);
   addTyping();
+  loadAffinity();
+  /* черновик незаконченного хода (как «продолжить печатать» в Emochi) */
+  $("chat-input").value = localStorage.getItem(DRAFT_KEY + characterId) || "";
+  autoGrow($("chat-input"));
   try {
     const data = await api(`/api/history?character_id=${characterId}`);
     addTyping().remove();
@@ -599,6 +633,30 @@ async function openChat(characterId) {
 
 $("btn-back").onclick = () => { haptic(); showScreen("screen-catalog"); };
 
+/* ---------- ❤️ Близость (Affinity, как шкала отношений в Emochi) ---------- */
+
+async function loadAffinity() {
+  if (!state.currentChar) return;
+  try {
+    const a = await api(`/api/affinity?character_id=${state.currentChar.id}`);
+    state.affinity = a;
+    $("affinity-badge").textContent = `❤️ ${a.points}`;
+    if (state.lastAffinityLevel !== undefined && a.level !== state.lastAffinityLevel) {
+      haptic("success");
+      toast(`❤️ Новый уровень близости: ${a.level}!`);
+    }
+    state.lastAffinityLevel = a.level;
+  } catch (e) { /* близость не критична */ }
+}
+
+function renderAffinityBlock(a) {
+  $("affinity-line").textContent = `${a.level} — ❤️ ${a.points} очков`;
+  $("affinity-fill").style.width = `${Math.max(4, Math.round(a.progress * 100))}%`;
+  $("affinity-stats").textContent = a.next_at
+    ? `До следующего уровня: ${a.next_at - a.points} очков (за каждый твой ход +2) · сообщений в чате: ${a.messages}`
+    : `Максимальный уровень «${a.level}»! Сообщений в чате: ${a.messages}`;
+}
+
 /* ---------- 💡 Варианты хода (как подсказки в Emochi) ---------- */
 
 function renderSuggestions(list) {
@@ -608,10 +666,13 @@ function renderSuggestions(list) {
     bar.classList.add("hidden");
     return;
   }
-  bar.innerHTML = list.map((s, i) =>
-    `<button class="sug-chip" data-i="${i}">${escapeHtml(s)}</button>`).join("");
+  /* первый чип — всегда 🎲 твист (сюжетный поворот от «режиссёра») */
+  bar.innerHTML =
+    '<button class="sug-chip twist">🎲 Твист</button>' +
+    list.map((s) => `<button class="sug-chip">${escapeHtml(s)}</button>`).join("");
   bar.classList.remove("hidden");
-  bar.querySelectorAll(".sug-chip").forEach((el) => {
+  bar.querySelector(".twist").onclick = () => doTwist();
+  bar.querySelectorAll(".sug-chip:not(.twist)").forEach((el) => {
     el.onclick = () => {
       haptic();
       $("chat-input").value = el.textContent;
@@ -627,6 +688,7 @@ async function sendCurrentMessage() {
   if (!text || !state.currentChar) return;
   input.value = "";
   autoGrow(input);
+  saveDraft();
   renderSuggestions([]);
   const bubble = addBubble("user", text);
   await runTurn({ character_id: state.currentChar.id, message: text }, {
@@ -649,6 +711,7 @@ async function runTurn(body, opts = {}) {
       opts.userBubble.dataset.msgId = data.user_message_id;
     }
     renderSuggestions(data.suggestions);
+    loadAffinity();                    // ❤️ близость выросла?
     haptic("success");
     if (state.prefs.voice_enabled) autoVoice();   // 🎙 авто-озвучка
   } catch (e) {
@@ -669,12 +732,21 @@ function setActionsDisabled(disabled) {
 
 $("btn-send").onclick = () => { haptic(); sendCurrentMessage(); };
 
+/* черновик ввода сохраняется на героя и возвращается после перезагрузки */
+const DRAFT_KEY = "rp_draft_";
+
+function saveDraft() {
+  if (state.currentChar) {
+    localStorage.setItem(DRAFT_KEY + state.currentChar.id, $("chat-input").value);
+  }
+}
+
 const input = $("chat-input");
 function autoGrow(el) {
   el.style.height = "auto";
   el.style.height = Math.min(el.scrollHeight, 110) + "px";
 }
-input.addEventListener("input", () => autoGrow(input));
+input.addEventListener("input", () => { autoGrow(input); saveDraft(); });
 input.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey) {
     ev.preventDefault();
@@ -709,6 +781,38 @@ $("btn-regen").onclick = () => {
   renderSuggestions([]);
   runTurn({ character_id: state.currentChar.id, regenerate: true }, { replaceLast: true });
 };
+
+/* --- ⏩ Продолжить сцену без твоего хода --- */
+$("btn-more").onclick = () => {
+  if (!state.currentChar) return;
+  haptic();
+  renderSuggestions([]);
+  runTurn({ character_id: state.currentChar.id, continue: true });
+};
+
+/* --- 🎲 Сюжетный твист: «режиссёр» вносит неожиданный поворот --- */
+async function doTwist() {
+  if (!state.currentChar) return;
+  haptic("medium");
+  renderSuggestions([]);
+  const typing = addTyping();
+  setActionsDisabled(true);
+  try {
+    const data = await api("/api/twist", {
+      method: "POST", body: { character_id: state.currentChar.id },
+    });
+    typing.remove();
+    addBubble("scene", data.text, data.id);
+    toast("🎲 Сюжетный поворот!");
+    haptic("success");
+    await runTurn({ character_id: state.currentChar.id, continue: true });
+  } catch (e) {
+    typing.remove();
+    toast(e.message, true);
+  } finally {
+    setActionsDisabled(false);
+  }
+}
 
 /* --- 🎙 Озвучить последнее сообщение (целиком, с эмоциями) --- */
 async function fetchVoiceBlob() {
@@ -866,14 +970,20 @@ $("btn-settings").onclick = async () => {
   haptic("medium");
   openModal("modal-settings");
   $("chk-autovoice").checked = !!state.prefs.voice_enabled;
+  buildVoiceChips();
+  if (state.affinity) renderAffinityBlock(state.affinity);
   try {
-    const [models, persona] = await Promise.all([api("/api/model"), api("/api/persona")]);
+    const [models, persona, fresh] = await Promise.all([
+      api("/api/model"), api("/api/persona"),
+      api(`/api/affinity?character_id=${state.currentChar.id}`),
+    ]);
     $("sel-model").innerHTML = models.available
       .map((m) => `<option value="${escapeHtml(m)}" ${m === models.current ? "selected" : ""}>${escapeHtml(m)}</option>`)
       .join("");
     $("p-name").value = persona.name || "";
     $("p-appearance").value = persona.appearance || "";
     $("p-personality").value = persona.personality || "";
+    renderAffinityBlock(fresh);
   } catch (e) {
     toast(e.message, true);
   }
@@ -892,6 +1002,45 @@ $("btn-settings").onclick = async () => {
     block.classList.add("hidden");
   }
 };
+
+/* ---------- 🎙 голос для ЛЮБОГО героя (только для тебя) ---------- */
+
+const VOICE_LABELS = {
+  male: "🧔 Мужской",
+  female: "👩 Женский",
+  deep: "🐉 Глубокий",
+  bright: "✨ Звонкий",
+};
+
+async function buildVoiceChips() {
+  const row = $("voice-chips");
+  const cid = state.currentChar.id;
+  try {
+    const data = await api(`/api/voice_pref?character_id=${cid}`);
+    const current = data.voice;
+    row.innerHTML = Object.entries(VOICE_LABELS).map(([k, label]) =>
+      `<button class="voice-chip ${k === current ? "selected" : ""}" data-v="${k}">${label}</button>`
+    ).join("");
+    row.querySelectorAll(".voice-chip").forEach((el) => {
+      el.onclick = async () => {
+        haptic("medium");
+        try {
+          await api("/api/voice_pref", {
+            method: "POST",
+            body: { character_id: cid, voice: el.dataset.v },
+          });
+          row.querySelectorAll(".voice-chip").forEach((x) =>
+            x.classList.toggle("selected", x === el));
+          toast("🎙 Голос обновлён — озвучка звучит по-новому");
+        } catch (e) {
+          toast(e.message, true);
+        }
+      };
+    });
+  } catch (e) {
+    row.innerHTML = "";
+  }
+}
 
 $("chk-autovoice").onchange = async () => {
   const on = $("chk-autovoice").checked;
@@ -950,6 +1099,74 @@ async function changeCover(file) {
   }
 }
 
+/* ---------- 🔍 Поиск по сообщениям диалога ---------- */
+
+async function runSearch() {
+  const q = $("search-input").value.trim();
+  if (!state.currentChar) return;
+  if (q.length < 2) {
+    toast("Введи минимум 2 символа", true);
+    return;
+  }
+  const box = $("search-results");
+  box.innerHTML = '<p class="hint">⏳ Ищу…</p>';
+  try {
+    const data = await api(
+      `/api/search?character_id=${state.currentChar.id}&q=${encodeURIComponent(q)}`
+    );
+    const items = data.items || [];
+    if (!items.length) {
+      box.innerHTML = `
+        <div class="album-empty">
+          <div class="album-empty-ico">🔍</div>
+          В этом диалоге ничего не нашлось.
+        </div>`;
+      return;
+    }
+    box.innerHTML = items.map((m) => `
+      <div class="search-hit">
+        <div class="fav-head">
+          <span class="fav-who">${m.role === "user" ? "👤 Ты" : m.role === "scene" ? "🎬 Сюжет" : "🎭 " + escapeHtml(state.currentChar.name)}</span>
+          <span class="fav-date">${escapeHtml(String(m.created_at || "").slice(0, 16))}</span>
+        </div>
+        <div class="fav-text">${formatRp(m.content)}</div>
+      </div>`).join("");
+  } catch (e) {
+    box.innerHTML = "";
+    toast(e.message, true);
+  }
+}
+
+$("btn-search-run").onclick = () => { haptic(); runSearch(); };
+$("search-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); runSearch(); }
+});
+
+/* ---------- 📤 Экспорт диалога в TXT ---------- */
+
+$("btn-export-chat").onclick = async () => {
+  if (!state.currentChar) return;
+  haptic();
+  try {
+    const res = await fetch(`/api/export?character_id=${state.currentChar.id}`, {
+      headers: { "X-Telegram-Init-Data": initData() },
+    });
+    if (!res.ok) throw new Error(`Ошибка ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `roleplay_${state.currentChar.name.replace(/[^\wа-яёА-ЯЁ-]+/g, "_")}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast("💾 Диалог сохраняется в файл…");
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
 $("sel-model").onchange = async () => {
   try {
     await api("/api/model", { method: "POST", body: { model: $("sel-model").value } });
@@ -1007,6 +1224,7 @@ applySpeechMode();
 buildThemeRow();
 loadPrefs();
 loadCatalog();
+renderRecent();
 if (!initData()) {
   toast("Открой через Telegram-бота для полной версии (или включи DEV_MODE)", true);
 }

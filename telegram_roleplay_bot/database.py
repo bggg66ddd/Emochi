@@ -7,7 +7,9 @@
 - personas      — «кто я в ролевой» (/persona): имя, внешность, характер;
 - user_settings — активный персонаж, модель LLM, авто-озвучка;
 - album         — «Альбом» (как в Emochi): фото сцен, сгенерированные в чатах;
-- favorites     — «Сохранённое»: сообщения, отмеченные ⭐ в чате.
+- favorites     — «Сохранённое»: сообщения, отмеченные ⭐ в чате;
+- affinity      — ❤️ близость с героем (очки за живые ходы + уровни);
+- voice_prefs   — 🎙 голос, выбранный пользователем для конкретного героя.
 
 Все функции асинхронные. Используется одно постоянное соединение —
 aiosqlite сериализует операции внутри себя, поэтому фоновые задачи
@@ -86,6 +88,21 @@ CREATE TABLE IF NOT EXISTS favorites (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_fav_user ON favorites (user_id, id);
+
+CREATE TABLE IF NOT EXISTS affinity (
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, character_id)
+);
+
+CREATE TABLE IF NOT EXISTS voice_prefs (
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    voice TEXT NOT NULL,
+    PRIMARY KEY (user_id, character_id)
+);
 """
 
 
@@ -236,6 +253,126 @@ async def delete_favorite(user_id: int, fav_id: int) -> bool:
     return cur.rowcount > 0
 
 
+# ------------------------------------------------------------------ ❤️ близость (Affinity)
+
+# Уровни близости, как шкала отношений в Emochi: чем больше живых ходов,
+# тем теплее отношения. (порог, название)
+AFFINITY_LEVELS = [
+    (0,    "Знакомый"),
+    (60,   "Приятель"),
+    (180,  "Товарищ"),
+    (400,  "Друг"),
+    (800,  "Близкий друг"),
+    (1500, "Лучший друг"),
+    (2600, "Родственная душа"),
+]
+
+
+def affinity_level(points: int):
+    """(название_уровня, порог_уровня, порог_следующего_или_None)."""
+    current = AFFINITY_LEVELS[0]
+    nxt = None
+    for threshold, name in AFFINITY_LEVELS:
+        if points >= threshold:
+            current = (threshold, name)
+        elif nxt is None:
+            nxt = threshold
+    return current[1], current[0], nxt
+
+
+async def add_affinity(user_id: int, character_id: int, delta: int) -> int:
+    """Начисляет очки близости и возвращает новое значение."""
+    await _execute(
+        "INSERT INTO affinity (user_id, character_id, points) VALUES (?, ?, ?)"
+        " ON CONFLICT (user_id, character_id)"
+        " DO UPDATE SET points = points + excluded.points,"
+        " updated_at = datetime('now')",
+        (user_id, character_id, delta),
+    )
+    row = await _fetchone(
+        "SELECT points FROM affinity WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["points"] if row else delta
+
+
+async def get_affinity(user_id: int, character_id: int) -> dict:
+    """Очки близости + количество сообщений в паре (для статистики)."""
+    row = await _fetchone(
+        "SELECT points FROM affinity WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    points = row["points"] if row else 0
+    counted = await _fetchone(
+        "SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    level_name, level_at, next_at = affinity_level(points)
+    return {
+        "points": points,
+        "level": level_name,
+        "level_at": level_at,
+        "next_at": next_at,
+        "progress": (
+            min(1.0, (points - level_at) / (next_at - level_at))
+            if next_at else 1.0
+        ),
+        "messages": counted["n"] if counted else 0,
+    }
+
+
+# ------------------------------------------------------------------ 🎙 голос для любого героя
+
+async def set_voice_pref(user_id: int, character_id: int, voice: str) -> None:
+    await _execute(
+        "INSERT INTO voice_prefs (user_id, character_id, voice) VALUES (?, ?, ?)"
+        " ON CONFLICT (user_id, character_id) DO UPDATE SET voice = excluded.voice",
+        (user_id, character_id, voice),
+    )
+
+
+async def get_voice_pref(user_id: int, character_id: int):
+    row = await _fetchone(
+        "SELECT voice FROM voice_prefs WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["voice"] if row else None
+
+
+# ------------------------------------------------------------------ 📜 недавние чаты + поиск
+
+async def list_recent_dialogs(user_id: int, limit: int = 6) -> list:
+    """Последние чаты пользователя: герой, последнее сообщение, время."""
+    return await _fetchall(
+        "SELECT m.character_id, c.name AS character_name, c.cover AS cover,"
+        " m.role AS role, m.content AS content, m.created_at AS created_at,"
+        " MAX(m.id) AS last_id"
+        " FROM messages m JOIN characters c ON c.id = m.character_id"
+        " WHERE m.user_id = ? GROUP BY m.character_id"
+        " ORDER BY last_id DESC LIMIT ?",
+        (user_id, limit),
+    )
+
+
+async def search_messages(user_id: int, character_id: int, q: str, limit: int = 30) -> list:
+    """Поиск по тексту сообщений диалога (свежие — первыми)."""
+    like = f"%{q}%"
+    return await _fetchall(
+        "SELECT id, role, content, created_at FROM messages"
+        " WHERE user_id = ? AND character_id = ? AND content LIKE ?"
+        " ORDER BY id DESC LIMIT ?",
+        (user_id, character_id, like, limit),
+    )
+
+
+async def count_pair_messages(user_id: int, character_id: int) -> int:
+    row = await _fetchone(
+        "SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["n"] if row else 0
+
+
 async def get_character(character_id: int):
     return await _fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
 
@@ -331,6 +468,10 @@ async def delete_user_message(user_id: int, message_id: int) -> bool:
     )
     await _db.commit()
     return cur.rowcount > 0
+
+
+async def get_message_by_id(message_id: int):
+    return await _fetchone("SELECT * FROM messages WHERE id = ?", (message_id,))
 
 
 async def reset_dialog(user_id: int, character_id: int) -> None:

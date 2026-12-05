@@ -176,8 +176,17 @@ async def chat_completion(messages: list, model: str,
     raise RuntimeError(f"Все модели недоступны: {last_error}")
 
 
-async def roleplay_reply(user_id: int, character, persona, model: str):
+def _llm_role(role: str) -> str:
+    """Роли в БД → роли OpenAI: сцена-твист читается как реплика режиссёра
+    (user), остальное передаётся как есть."""
+    return "user" if role in ("user", "scene") else "assistant"
+
+
+async def roleplay_reply(user_id: int, character, persona, model: str,
+                         extra_user: str = None):
     """Полный ролевой ход: контекст → LLM → сохранение ответа в БД.
+    extra_user — невидимая реплика-инструкция ПОСЛЕ истории (для
+    «⏩ Продолжить сцену»), она не сохраняется в диалог.
     Возвращает (ответ, id_сообщения_в_БД, варианты_хода)."""
     summary = await db.get_summary(user_id, character["id"])
     system_prompt = build_system_prompt(character, persona, summary)
@@ -185,12 +194,64 @@ async def roleplay_reply(user_id: int, character, persona, model: str):
     history = await db.get_recent_messages(user_id, character["id"], config.CONTEXT_LIMIT)
 
     messages = [{"role": "system", "content": system_prompt}] + [
-        {"role": m["role"], "content": m["content"]} for m in history
+        {"role": _llm_role(m["role"]), "content": m["content"]} for m in history
     ]
+    if extra_user:
+        messages.append({"role": "user", "content": extra_user})
     raw, _used_model = await chat_completion(messages, model)
     reply, suggestions = split_suggestions(raw)
     msg_id = await db.add_message(user_id, character["id"], "assistant", reply)
     return reply, msg_id, suggestions
+
+
+# ============================================================
+#  🎲 Сюжетный твист: «режиссёр» вносит неожиданный поворот
+# ============================================================
+
+TWIST_RULES = (
+    "Ты — режиссёр этой ролевой истории. Придумай ОДИН неожиданный, но "
+    "логичный поворот для текущей сцены (3–5 предложений, художественно, "
+    "на русском). Это может быть: новое событие, чьё-то появление, находка, "
+    "резкая перемена погоды или настроения, тайна прошлого героя. "
+    "Пиши от третьего лица, с *действиями* в звёздочках и прямым текстом, "
+    "но НЕ пиши реплик и действий за собеседника ({{user}}) — только "
+    "обстоятельства и окружение. Ответ начни сразу с текста поворота, "
+    "без пояснений и вступлений."
+)
+
+
+async def generate_twist(user_id: int, character, persona, model: str) -> int:
+    """Создаёт поворот сюжета, сохраняет его в диалог ролью 'scene'
+    (в чате рисуется отдельной «сценой», в промпт читается как режиссёрская
+    реплика). Возвращает id сообщения-сцены."""
+    summary = await db.get_summary(user_id, character["id"])
+    parts = [
+        f"История: герой {character['name']} ({{char}}) и собеседник {{user}}.",
+        character["system_prompt"],
+    ]
+    if summary:
+        parts.append("📜 ЛЕТОПИСЬ ПРОШЛЫХ СОБЫТИЙ:\n" + summary)
+    parts.append(TWIST_RULES)
+    prompt = "\n\n".join(parts)
+    prompt = prompt.replace(
+        "{{char}}", character["name"]
+    ).replace(
+        "{{user}}",
+        (persona["name"] or "Путник") if persona else "Путник",
+    )
+
+    raw, _used = await chat_completion(
+        [
+            {"role": "system", "content": prompt},
+            {"role": "user",
+             "content": "Внезапный поворот сюжета для текущей сцены:"},
+        ],
+        model,
+        max_tokens=500,
+        temperature=0.9,
+    )
+    twist, _ = split_suggestions(raw)
+    return await db.add_message(user_id, character["id"], "scene", twist[:3000])
 
 
 # ============================================================

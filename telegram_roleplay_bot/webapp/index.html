@@ -30,6 +30,11 @@
         <p>10 персонажей · своя персона · долгая память сюжета</p>
       </div>
 
+      <div id="recent-block" class="hidden">
+        <h2 class="album-title">📜 Продолжить истории</h2>
+        <div class="recent-row" id="recent-row"></div>
+      </div>
+
       <div class="chips" id="filter-chips"></div>
       <div class="grid" id="char-grid"></div>
     </div>
@@ -111,6 +116,7 @@
         <div id="chat-name">…</div>
         <div class="chat-sub" id="chat-fandom">…</div>
       </div>
+      <div class="affinity" id="affinity-badge" title="❤️ Близость: растёт за живые ходы">❤️ 0</div>
       <div class="online-dot"></div>
     </header>
 
@@ -121,6 +127,7 @@
     <div class="actionbar">
       <button class="action-btn" id="btn-photo" title="Фото сцены">📸<span>Фото</span></button>
       <button class="action-btn" id="btn-regen" title="Перегенерировать">🔄<span>Заново</span></button>
+      <button class="action-btn" id="btn-more" title="Продолжить сцену без твоего хода">⏩<span>Дальше</span></button>
       <button class="action-btn" id="btn-voice" title="Озвучить последнее сообщение целиком (речь + действия)">🎙<span>Голос</span></button>
       <button class="action-btn" id="btn-speech" title="Подсветка реплик: речь персонажа и твоя речь">✏️<span>Реплики</span></button>
       <button class="action-btn" id="btn-settings" title="Настройки">⚙️<span>Ещё</span></button>
@@ -139,6 +146,11 @@
         <h2>⚙️ Настройки</h2>
         <button class="icon-btn" data-close="modal-settings">✕</button>
       </div>
+
+      <h3 class="sec-title">❤️ Близость с героем</h3>
+      <div class="affinity-line" id="affinity-line">…</div>
+      <div class="affinity-bar"><div class="affinity-fill" id="affinity-fill"></div></div>
+      <p class="hint" id="affinity-stats"></p>
 
       <h3 class="sec-title">🧠 Модель OpenRouter</h3>
       <select id="sel-model"></select>
@@ -163,11 +175,16 @@
         <input type="checkbox" id="chk-autovoice">
         <span>Авто-озвучка ответов персонажа</span>
       </label>
+      <p class="hint">Голос ЭТОГО героя (даже встроенного — только для тебя):</p>
+      <div class="voice-chips" id="voice-chips"></div>
 
       <div id="share-block">
-        <h3 class="sec-title">📤 Поделиться</h3>
+      <h3 class="sec-title">📤 Поделиться и сохранить</h3>
+      <button class="btn ghost wide" id="btn-export-chat">💾 Скачать диалог в TXT</button>
+      <div id="share-block">
         <button class="btn ghost wide" id="btn-share-char">📤 Скопировать карточку героя</button>
         <p class="hint">Друг вставит её у себя: «＋ Создать героя» → «📥 Импорт героя».</p>
+      </div>
       </div>
 
       <div id="cover-settings-block" class="hidden">
@@ -195,6 +212,21 @@
         <button class="btn danger wide" id="btn-msg-del">🗑 Удалить из диалога</button>
       </div>
       <p class="hint">Приветственное сообщение удалить нельзя — только сохранить или скопировать.</p>
+    </div>
+  </div>
+
+  <!-- ==================== 🔍 ПОИСК ПО ЧАТУ ==================== -->
+  <div id="modal-search" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>🔍 Поиск в чате</h2>
+        <button class="icon-btn" data-close="modal-search">✕</button>
+      </div>
+      <div class="search-row">
+        <input type="text" id="search-input" maxlength="64" placeholder="Слово или фраза…">
+        <button class="btn primary" id="btn-search-run">Найти</button>
+      </div>
+      <div class="search-results" id="search-results"></div>
     </div>
   </div>
 
