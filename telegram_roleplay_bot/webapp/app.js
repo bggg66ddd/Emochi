@@ -528,15 +528,53 @@ function rpVars(text) {
     .replace(/\{\{char\}\}/gi, state.currentChar ? state.currentChar.name : "Персонаж");
 }
 
-function addBubble(role, content, msgId = null) {
+function addBubble(role, content, msgId = null, reactions = null) {
   const div = document.createElement("div");
   div.className = `msg ${role}`;
   div.innerHTML = formatRp(rpVars(content));
   div.dataset.raw = content;                     // оригинал для ⭐/📋/🗑
   if (msgId) div.dataset.msgId = msgId;
+  if (msgId) renderReacts(div, reactions);
   $("chat-messages").appendChild(div);
   scrollChat();
   return div;
+}
+
+/* ---------- 😍 реакции на сообщениях ---------- */
+
+const REACTIONS = ["❤️", "🔥", "😂", "😮", "👍", "😢"];
+
+function renderReacts(div, reacts) {
+  let row = div.querySelector(".msg-reacts");
+  const counts = (reacts && reacts.counts) || {};
+  const mine = reacts && reacts.mine;
+  const entries = Object.entries(counts);
+  if (!entries.length) {
+    if (row) row.remove();
+    return;
+  }
+  if (!row) {
+    row = document.createElement("div");
+    row.className = "msg-reacts";
+    div.appendChild(row);
+  }
+  row.innerHTML = entries.map(([e, n]) =>
+    `<button class="react-chip ${mine === e ? "mine" : ""}" data-e="${e}">${e}${n > 1 ? " " + n : ""}</button>`
+  ).join("");
+}
+
+async function sendReact(bubble, emoji) {
+  const id = bubble && bubble.dataset.msgId;
+  if (!id) return;
+  haptic("medium");
+  try {
+    const data = await api("/api/react", {
+      method: "POST", body: { message_id: Number(id), emoji },
+    });
+    renderReacts(bubble, data);
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 function addFigure(src, caption, alt = "Сцена") {
@@ -578,7 +616,7 @@ function renderHistory(messages) {
   box.innerHTML = "";
   messages.forEach((m) => {
     const role = m.role === "user" ? "user" : m.role === "scene" ? "scene" : "char";
-    addBubble(role, m.content, m.id);
+    addBubble(role, m.content, m.id, m.reactions);
   });
 }
 
@@ -725,7 +763,7 @@ async function runTurn(body, opts = {}) {
 }
 
 function setActionsDisabled(disabled) {
-  ["btn-photo", "btn-regen", "btn-voice", "btn-send"].forEach(
+  ["btn-photo", "btn-regen", "btn-more", "btn-voice", "btn-book", "btn-send"].forEach(
     (id) => { $(id).disabled = disabled; }
   );
 }
@@ -851,6 +889,37 @@ async function autoVoice() {
   } catch (e) { /* авто-озвучка не должна ронять чат */ }
 }
 
+/* ---------- 📖 Аудио-книга: весь диалог одним mp3 ----------
+   Реплики героя читает его голос, твои — голос автора,
+   сюжетные сцены — рассказчик. До 24 последних реплик. */
+async function playBook() {
+  if (!state.currentChar) return;
+  haptic("medium");
+  const status = $("book-status");
+  const audio = $("book-audio");
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.classList.add("hidden");
+  status.textContent = "⏳ Собираю аудио-книгу — читает герой и голос автора… Это занимает до полминуты.";
+  openModal("modal-audio");
+  try {
+    const blob = await api(`/api/voice_book?character_id=${state.currentChar.id}`);
+    if (state.bookUrl) URL.revokeObjectURL(state.bookUrl);
+    state.bookUrl = URL.createObjectURL(blob);
+    audio.src = state.bookUrl;
+    audio.classList.remove("hidden");
+    status.textContent =
+      `📖 «${state.currentChar.name}»: ${state.currentChar.name} читает своим голосом, твои реплики — голос автора, 🎬-сцены — рассказчик`;
+    audio.play().catch(() => {});
+    haptic("success");
+  } catch (e) {
+    closeModal("modal-audio");
+    toast(e.message, true);
+  }
+}
+
+$("btn-book").onclick = playBook;
+
 /* ============================================================
    МЕНЮ СООБЩЕНИЯ: долгое нажатие / правый клик по пузырю
    (⭐ Сохранить · 📋 Копировать · 🗑 Удалить)
@@ -864,13 +933,31 @@ function openMsgMenu(bubble) {
   const preview = bubble.dataset.raw || bubble.textContent || "";
   $("msg-preview").textContent = preview.slice(0, 160) + (preview.length > 160 ? "…" : "");
   $("btn-msg-del").disabled = !bubble.dataset.msgId;
+  /* строка реакций: эмодзи с подсветкой своей текущей */
+  const row = $("msg-react-row");
+  const chips = row.querySelectorAll(".react-chip");
+  const mine = bubble.querySelector(".react-chip.mine");
+  chips.forEach((el) => {
+    el.classList.toggle("selected", !!mine && mine.dataset.e === el.dataset.e);
+    el.style.display = bubble.dataset.msgId ? "" : "none";
+  });
   openModal("modal-msg");
 }
+
+/* реакции из меню сообщения */
+$("msg-react-row").onclick = (ev) => {
+  const chip = ev.target.closest(".react-chip");
+  if (!chip || !msgMenuTarget) return;
+  haptic();
+  sendReact(msgMenuTarget, chip.dataset.e);
+  closeModal("modal-msg");
+};
 
 function bindMessageMenu() {
   const box = $("chat-messages");
   let timer = null;
   let startX = 0, startY = 0;
+  let lastTapBubble = null, lastTapTime = 0;
   box.addEventListener("pointerdown", (ev) => {
     const bubble = ev.target.closest(".msg");
     if (!bubble) return;
@@ -883,7 +970,20 @@ function bindMessageMenu() {
     }, 550);
   });
   const cancel = () => { clearTimeout(timer); timer = null; };
-  box.addEventListener("pointerup", cancel);
+  box.addEventListener("pointerup", (ev) => {
+    cancel();
+    /* двойной тап по пузырю = ❤️ быстрое сердце */
+    const bubble = ev.target.closest(".msg");
+    const now = Date.now();
+    if (bubble && lastTapBubble === bubble && now - lastTapTime < 350
+        && !ev.target.closest(".react-chip") && bubble.dataset.msgId) {
+      sendReact(bubble, "❤️");
+      lastTapBubble = null;
+    } else {
+      lastTapBubble = bubble;
+      lastTapTime = now;
+    }
+  });
   box.addEventListener("pointercancel", cancel);
   box.addEventListener("pointerleave", cancel);
   box.addEventListener("pointermove", (ev) => {
@@ -897,6 +997,14 @@ function bindMessageMenu() {
     ev.preventDefault();
     haptic("medium");
     openMsgMenu(bubble);
+  });
+  /* клик по чипу реакции прямо в пузыре */
+  box.addEventListener("click", (ev) => {
+    const chip = ev.target.closest(".react-chip");
+    if (chip) {
+      const bubble = chip.closest(".msg");
+      sendReact(bubble, chip.dataset.e);
+    }
   });
 }
 
@@ -973,9 +1081,10 @@ $("btn-settings").onclick = async () => {
   buildVoiceChips();
   if (state.affinity) renderAffinityBlock(state.affinity);
   try {
-    const [models, persona, fresh] = await Promise.all([
+    const [models, persona, fresh, lore] = await Promise.all([
       api("/api/model"), api("/api/persona"),
       api(`/api/affinity?character_id=${state.currentChar.id}`),
+      api(`/api/lore?character_id=${state.currentChar.id}`),
     ]);
     $("sel-model").innerHTML = models.available
       .map((m) => `<option value="${escapeHtml(m)}" ${m === models.current ? "selected" : ""}>${escapeHtml(m)}</option>`)
@@ -983,6 +1092,7 @@ $("btn-settings").onclick = async () => {
     $("p-name").value = persona.name || "";
     $("p-appearance").value = persona.appearance || "";
     $("p-personality").value = persona.personality || "";
+    $("lore-text").value = lore.text || "";
     renderAffinityBlock(fresh);
   } catch (e) {
     toast(e.message, true);
@@ -1054,6 +1164,113 @@ $("chk-autovoice").onchange = async () => {
     toast(e.message, true);
   }
 };
+
+/* ---------- 📌 заметки о сюжете (канон истории, читает LLM) ---------- */
+
+$("btn-lore-save").onclick = async () => {
+  if (!state.currentChar) return;
+  haptic();
+  try {
+    await api("/api/lore", {
+      method: "POST",
+      body: { character_id: state.currentChar.id, text: $("lore-text").value.trim() },
+    });
+    haptic("success");
+    toast("📌 Заметки сохранены — герой будет их учитывать");
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+/* ---------- 🔤 размер текста чата (S / M / L) ---------- */
+
+const FONT_KEY = "rp_font";
+const FONT_SIZES = [
+  { key: "s", label: "A−", title: "Мелкий" },
+  { key: "m", label: "A",  title: "Обычный" },
+  { key: "l", label: "A+", title: "Крупный" },
+];
+
+function buildFontRow() {
+  $("font-row").innerHTML = FONT_SIZES.map((f) =>
+    `<button class="font-chip f-${f.key}" data-s="${f.key}" title="${f.title}">${f.label}</button>`
+  ).join("");
+  $("font-row").querySelectorAll(".font-chip").forEach((el) => {
+    el.onclick = () => {
+      haptic("medium");
+      localStorage.setItem(FONT_KEY, el.dataset.s);
+      applyFontSize();
+      toast("🔤 Размер текста: " + { s: "мелкий", m: "обычный", l: "крупный" }[el.dataset.s]);
+    };
+  });
+}
+
+function applyFontSize() {
+  document.body.dataset.font = localStorage.getItem(FONT_KEY) || "m";
+  $("font-row").querySelectorAll(".font-chip").forEach((el) =>
+    el.classList.toggle("selected", el.dataset.s === document.body.dataset.font));
+}
+
+/* ---------- 🎁 ежедневный стрик ---------- */
+
+function renderStreakChip(streak) {
+  const chip = $("streak-chip");
+  if (streak > 0) {
+    chip.textContent = `🔥 ${streak}`;
+    chip.classList.remove("hidden");
+  } else {
+    chip.classList.add("hidden");
+  }
+}
+
+async function doCheckin() {
+  try {
+    const d = await api("/api/checkin", { method: "POST" });
+    state.streak = d.streak;
+    renderStreakChip(d.streak);
+    const today = new Date().toISOString().slice(0, 10);
+    if (d.new && !localStorage.getItem("rp_gift_" + today)) {
+      localStorage.setItem("rp_gift_" + today, "1");
+      $("gift-streak").textContent = d.streak;
+      $("gift-text").textContent = d.streak === 1
+        ? "Серия началась! Заходи каждый день — герои ждут продолжения истории."
+        : `Ты в игре ${d.streak} день подряд! Герои рады, что история не брошена.`;
+      openModal("modal-gift");
+      haptic("success");
+    }
+  } catch (e) { /* стрик не критичен */ }
+}
+
+/* ---------- 📊 профиль игрока ---------- */
+
+$("user-chip").onclick = async () => {
+  haptic("medium");
+  openModal("modal-profile");
+  $("pf-top").innerHTML = "";
+  try {
+    const p = await api("/api/profile");
+    $("pf-messages").textContent = p.messages;
+    $("pf-chars").textContent = p.chars;
+    $("pf-days").textContent = p.days;
+    $("pf-streak").textContent = p.streak || 0;
+    $("pf-aff").textContent = p.affinity_total;
+    $("pf-media").textContent = (p.photos || 0) + (p.saved || 0);
+    $("pf-top").innerHTML = p.top_char
+      ? `<div class="pf-top-in">
+           <img src="${escapeHtml(coverOrEmpty(p.top_char.cover))}" alt="">
+           <div><b>${escapeHtml(p.top_char.name)}</b>
+           <span>любимый герой · ${p.top_char.n} сообщений</span></div>
+         </div>`
+      : '<p class="hint">Напиши героям — и здесь появится любимчик.</p>';
+  } catch (e) {
+    closeModal("modal-profile");
+    toast(e.message, true);
+  }
+};
+
+function coverOrEmpty(cover) {
+  return cover ? `/static/covers/${encodeURIComponent(cover)}` : "";
+}
 
 /* 📤 Поделиться героем: JSON-карточка в буфер обмена */
 $("btn-share-char").onclick = async () => {
@@ -1222,9 +1439,12 @@ document.querySelectorAll(".modal").forEach((m) => {
 showUserChip();
 applySpeechMode();
 buildThemeRow();
+buildFontRow();
+applyFontSize();
 loadPrefs();
 loadCatalog();
 renderRecent();
+doCheckin();
 if (!initData()) {
   toast("Открой через Telegram-бота для полной версии (или включи DEV_MODE)", true);
 }

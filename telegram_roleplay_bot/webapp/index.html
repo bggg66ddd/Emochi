@@ -14,6 +14,7 @@
   <section id="screen-catalog" class="screen active">
     <header class="topbar">
       <div class="brand"><span class="brand-icon">🎭</span> ROLEPLAY</div>
+      <div class="streak-chip hidden" id="streak-chip" title="Дней подряд">🔥 0</div>
       <div class="user-chip" id="user-chip">…</div>
     </header>
 
@@ -128,6 +129,7 @@
       <button class="action-btn" id="btn-photo" title="Фото сцены">📸<span>Фото</span></button>
       <button class="action-btn" id="btn-regen" title="Перегенерировать">🔄<span>Заново</span></button>
       <button class="action-btn" id="btn-more" title="Продолжить сцену без твоего хода">⏩<span>Дальше</span></button>
+      <button class="action-btn" id="btn-book" title="📖 Аудио-книга: весь диалог одним mp3 (голос героя + голос автора)">📖<span>Книга</span></button>
       <button class="action-btn" id="btn-voice" title="Озвучить последнее сообщение целиком (речь + действия)">🎙<span>Голос</span></button>
       <button class="action-btn" id="btn-speech" title="Подсветка реплик: речь персонажа и твоя речь">✏️<span>Реплики</span></button>
       <button class="action-btn" id="btn-settings" title="Настройки">⚙️<span>Ещё</span></button>
@@ -170,6 +172,9 @@
       <h3 class="sec-title">🎨 Тема оформления</h3>
       <div class="theme-row" id="theme-row"></div>
 
+      <h3 class="sec-title">🔤 Размер текста</h3>
+      <div class="font-row" id="font-row"></div>
+
       <h3 class="sec-title">🎙 Озвучка</h3>
       <label class="switch-row">
         <input type="checkbox" id="chk-autovoice">
@@ -178,13 +183,17 @@
       <p class="hint">Голос ЭТОГО героя (даже встроенного — только для тебя):</p>
       <div class="voice-chips" id="voice-chips"></div>
 
-      <div id="share-block">
+      <h3 class="sec-title">📌 Заметки о сюжете</h3>
+      <p class="hint">Канон твоей истории: тайны, правила мира, цель героя — герой читает их каждый ход и следует им.</p>
+      <textarea id="lore-text" rows="3" maxlength="2000"
+        placeholder="Например: в городе запрещена магия; у Кая есть сестра-призрак; моя цель — найти ключ от башни…"></textarea>
+      <button class="btn ghost wide" id="btn-lore-save">📌 Сохранить заметки</button>
+
       <h3 class="sec-title">📤 Поделиться и сохранить</h3>
       <button class="btn ghost wide" id="btn-export-chat">💾 Скачать диалог в TXT</button>
       <div id="share-block">
         <button class="btn ghost wide" id="btn-share-char">📤 Скопировать карточку героя</button>
         <p class="hint">Друг вставит её у себя: «＋ Создать героя» → «📥 Импорт героя».</p>
-      </div>
       </div>
 
       <div id="cover-settings-block" class="hidden">
@@ -206,12 +215,64 @@
         <button class="icon-btn" data-close="modal-msg">✕</button>
       </div>
       <p class="msg-preview" id="msg-preview"></p>
+      <div class="msg-react-row" id="msg-react-row">
+        <button class="react-chip" data-e="❤️">❤️</button>
+        <button class="react-chip" data-e="🔥">🔥</button>
+        <button class="react-chip" data-e="😂">😂</button>
+        <button class="react-chip" data-e="😮">😮</button>
+        <button class="react-chip" data-e="👍">👍</button>
+        <button class="react-chip" data-e="😢">😢</button>
+      </div>
       <div class="msg-menu">
         <button class="btn ghost wide" id="btn-msg-fav">⭐ Сохранить</button>
         <button class="btn ghost wide" id="btn-msg-copy">📋 Копировать текст</button>
         <button class="btn danger wide" id="btn-msg-del">🗑 Удалить из диалога</button>
       </div>
       <p class="hint">Приветственное сообщение удалить нельзя — только сохранить или скопировать.</p>
+    </div>
+  </div>
+
+  <!-- ==================== 📖 АУДИО-КНИГА (плеер) ==================== -->
+  <div id="modal-audio" class="modal hidden">
+    <div class="modal-card audio-card">
+      <div class="modal-head">
+        <h2>📖 Аудио-книга</h2>
+        <button class="icon-btn" data-close="modal-audio">✕</button>
+      </div>
+      <div class="book-ico">🎧</div>
+      <p class="hint" id="book-status">Готовлю плеер…</p>
+      <audio id="book-audio" controls preload="none" class="hidden"></audio>
+    </div>
+  </div>
+
+  <!-- ==================== 🎁 ЕЖЕДНЕВНАЯ НАГРАДА ==================== -->
+  <div id="modal-gift" class="modal hidden">
+    <div class="modal-card gift-card">
+      <div class="gift-ico">🎁</div>
+      <h2>Награда за визит!</h2>
+      <div class="gift-streak" id="gift-streak">1</div>
+      <p class="gift-days">дней подряд в игре</p>
+      <p class="hint" id="gift-text"></p>
+      <button class="btn primary wide" data-close="modal-gift">🔥 Продолжаю историю</button>
+    </div>
+  </div>
+
+  <!-- ==================== 📊 ПРОФИЛЬ ИГРОКА ==================== -->
+  <div id="modal-profile" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>📊 Мой профиль</h2>
+        <button class="icon-btn" data-close="modal-profile">✕</button>
+      </div>
+      <div class="profile-grid">
+        <div class="pf-cell"><b id="pf-messages">0</b><span>сообщений</span></div>
+        <div class="pf-cell"><b id="pf-chars">0</b><span>героев</span></div>
+        <div class="pf-cell"><b id="pf-days">0</b><span>дней в игре</span></div>
+        <div class="pf-cell"><b id="pf-streak">0</b><span>🔥 стрик</span></div>
+        <div class="pf-cell"><b id="pf-aff">0</b><span>❤️ близости</span></div>
+        <div class="pf-cell"><b id="pf-media">0</b><span>🖼 фото и ⭐</span></div>
+      </div>
+      <div id="pf-top"></div>
     </div>
   </div>
 

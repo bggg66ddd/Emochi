@@ -49,13 +49,14 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 #  Промпты и контекст
 # ============================================================
 
-def build_system_prompt(character, persona, summary: str) -> str:
+def build_system_prompt(character, persona, summary: str, lore: str = "") -> str:
     """Собирает финальный системный промпт:
 
     1. сюжетная летопись (сжатая память) — всегда в начале;
     2. карточка персонажа;
     3. данные о пользователе (/persona) — подставляются вместо {{user}};
-    4. ГЛОБАЛЬНЫЕ ПРАВИЛА (анти-годмоддинг + литературный стиль).
+    4. 📌 заметки о сюжете пользователя (lore) — «режиссёрские указания»;
+    5. ГЛОБАЛЬНЫЕ ПРАВИЛА (анти-годмоддинг + литературный стиль).
     """
     user_name = (persona["name"] or "").strip() if persona else ""
     user_name = user_name or "Путник"
@@ -78,6 +79,12 @@ def build_system_prompt(character, persona, summary: str) -> str:
         if persona["personality"]:
             persona_lines.append(f"Характер: {persona['personality']}")
         parts.append("\n".join(persona_lines))
+    lore = (lore or "").strip()
+    if lore:
+        parts.append(
+            "📌 ЗАМЕТКИ О СЮЖЕТЕ (вписал пользователь — соблюдай их строго, "
+            "это канон текущей истории):\n" + lore
+        )
     parts.append(GLOBAL_RULES)
 
     prompt = "\n\n".join(parts)
@@ -189,7 +196,8 @@ async def roleplay_reply(user_id: int, character, persona, model: str,
     «⏩ Продолжить сцену»), она не сохраняется в диалог.
     Возвращает (ответ, id_сообщения_в_БД, варианты_хода)."""
     summary = await db.get_summary(user_id, character["id"])
-    system_prompt = build_system_prompt(character, persona, summary)
+    lore = await db.get_lore(user_id, character["id"])
+    system_prompt = build_system_prompt(character, persona, summary, lore)
     system_prompt += "\n\n" + SUGGEST_RULES
     history = await db.get_recent_messages(user_id, character["id"], config.CONTEXT_LIMIT)
 
@@ -225,12 +233,15 @@ async def generate_twist(user_id: int, character, persona, model: str) -> int:
     (в чате рисуется отдельной «сценой», в промпт читается как режиссёрская
     реплика). Возвращает id сообщения-сцены."""
     summary = await db.get_summary(user_id, character["id"])
+    lore = await db.get_lore(user_id, character["id"])
     parts = [
         f"История: герой {character['name']} ({{char}}) и собеседник {{user}}.",
         character["system_prompt"],
     ]
     if summary:
         parts.append("📜 ЛЕТОПИСЬ ПРОШЛЫХ СОБЫТИЙ:\n" + summary)
+    if lore.strip():
+        parts.append("📌 КАНОН ИСТОРИИ (от пользователя):\n" + lore.strip())
     parts.append(TWIST_RULES)
     prompt = "\n\n".join(parts)
     prompt = prompt.replace(
@@ -571,6 +582,16 @@ async def _google_tts_bytes(speech: str) -> bytes:
     return audio
 
 
+async def _tts_bytes(speech: str, voice_key: str) -> bytes:
+    """Синтезирует готовый очищенный текст в mp3-байты: edge-tts с просодией,
+    при недоступности Microsoft — запасной Google Translate TTS."""
+    try:
+        return await _edge_tts_bytes(prosody_groups(speech), voice_key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("edge-tts недоступен (%s), включаю запасной Google TTS", exc)
+        return await _google_tts_bytes(speech)
+
+
 async def synthesize_voice(text: str, voice_key: str, char_name: str = None,
                            out_path: str = None) -> str:
     """Синтезирует озвучку СЕГО сообщения (речь + повествование) и возвращает
@@ -586,12 +607,67 @@ async def synthesize_voice(text: str, voice_key: str, char_name: str = None,
             tempfile.gettempdir(), f"rp_voice_{int(time.time() * 1000)}.mp3"
         )
 
-    try:
-        audio = await _edge_tts_bytes(prosody_groups(speech), voice_key)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("edge-tts недоступен (%s), включаю запасной Google TTS", exc)
-        audio = await _google_tts_bytes(speech)
+    audio = await _tts_bytes(speech, voice_key)
 
     with open(out_path, "wb") as f:
         f.write(audio)
     return out_path
+
+
+# ============================================================
+#  📖 Аудио-книга: весь диалог одним mp3
+#  (голос героя — его пресет, голос автора — «male», сцены — «deep»)
+# ============================================================
+
+# Сколько последних сообщений читает аудио-книга (чтобы синтез не длился
+# вечно: каждая реплика — отдельный запрос к TTS).
+BOOK_MAX = 24
+
+# Между репликами в книге — короткая пауза: 14 пустых MPEG1-фреймов
+# (128 кбит/с, 44.1 кГц) ≈ 0.37 с тишины — «дыхание» диалога.
+_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413        # 417-байтовый пустой фрейм
+_PAUSE_MP3 = _FRAME * 14
+
+
+def build_book_segments(messages: list, character_voice: str) -> list:
+    """Диалог → [(voice_key, текст_реплики)] для аудио-книги.
+    user → голос автора («male»), assistant → голос героя,
+    scene → голос рассказчика («deep»). Пустые реплики отбрасываются."""
+    segments = []
+    for m in messages:
+        speech = clean_for_tts(m["content"], None)
+        if not speech:
+            continue
+        if m["role"] == "user":
+            voice = "male"                          # голос автора
+        elif m["role"] == "scene":
+            voice = "deep"                          # голос рассказчика
+        else:
+            voice = character_voice                 # голос героя
+        segments.append((voice, trim_for_tts(speech, 1200)))
+    return segments
+
+
+async def synthesize_book(user_id: int, character, user_voice: str = None) -> bytes:
+    """Собирает аудио-книгу диалога: последние BOOK_MAX реплик читаются
+    ПО ОЧЕРЕДИ разными голосами (герой — своим, автор — «male», сцены —
+    «deep») и склеиваются в один mp3. Возвращает байты аудио."""
+    rows = await db.get_recent_messages(user_id, character["id"], BOOK_MAX)
+    if not rows:
+        raise ValueError("Пока нечего читать: диалог пуст")
+    segments = build_book_segments(rows, character["voice"])
+    if user_voice:
+        segments = [
+            (user_voice if v == "male" else v, t) for v, t in segments
+        ]
+    if not segments:
+        raise ValueError("Нечего озвучивать: все реплики пустые")
+
+    parts: list = []
+    for i, (voice, speech) in enumerate(segments):
+        audio = await _tts_bytes(speech, voice)
+        parts.append(audio)
+        if i < len(segments) - 1:
+            parts.append(_PAUSE_MP3)
+        logger.info("Аудио-книга: сегмент %d/%d (%s) готов", i + 1, len(segments), voice)
+    return b"".join(parts)

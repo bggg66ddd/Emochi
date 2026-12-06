@@ -295,7 +295,7 @@ body {
 
 .msg {
   max-width: 86%; padding: 10px 14px; border-radius: 18px;
-  font-size: 14.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+  font-size: var(--msg-font, 14.5px); line-height: 1.5; white-space: pre-wrap; word-break: break-word;
   animation: msgin 0.22s ease both;
 }
 @keyframes msgin { from { opacity: 0; transform: translateY(8px); } }
@@ -358,15 +358,15 @@ body {
 @keyframes blink { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
 
 .actionbar {
-  display: flex; gap: 6px; padding: 8px 14px 4px;
+  display: flex; gap: 4px; padding: 8px 10px 4px;
 }
 .action-btn {
   flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px;
-  padding: 8px 2px; cursor: pointer; font-size: 16px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  padding: 8px 1px; cursor: pointer; font-size: 15px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
   color: var(--text); transition: all 0.15s ease;
 }
-.action-btn span { font-size: 9px; font-weight: 700; letter-spacing: 0.3px; color: var(--muted); text-transform: uppercase; }
+.action-btn span { font-size: 8.5px; font-weight: 700; letter-spacing: 0.2px; color: var(--muted); text-transform: uppercase; }
 .action-btn:active { transform: scale(0.94); border-color: var(--neon); }
 .action-btn:disabled { opacity: 0.45; }
 .action-btn.on {
@@ -734,3 +734,105 @@ option { background: #191233; color: var(--text); }
   border-radius: 14px; padding: 10px 12px;
 }
 .search-hit .fav-text { font-size: 13.5px; }
+
+/* ==================== v4: аудио-книга / реакции / стрик / профиль ==================== */
+
+/* ---------- 🔤 размер текста чата ---------- */
+
+body[data-font="s"] { --msg-font: 12.5px; }
+body[data-font="m"] { --msg-font: 14.5px; }
+body[data-font="l"] { --msg-font: 16px; }
+
+.font-row { display: flex; gap: 8px; }
+.font-chip {
+  flex: 1; padding: 10px 0; border-radius: 12px; cursor: pointer;
+  background: var(--panel); border: 2px solid var(--border);
+  color: var(--text); font-weight: 800; font-size: 14px;
+}
+.font-chip.f-s { font-size: 12px; }
+.font-chip.f-l { font-size: 17px; }
+.font-chip.selected { border-color: var(--neon); box-shadow: var(--glow); }
+
+/* ---------- 😍 реакции ---------- */
+
+.msg-reacts {
+  display: flex; gap: 6px; flex-wrap: wrap;
+  margin: 6px -4px -4px;
+}
+.react-chip {
+  padding: 3px 9px; border-radius: 20px; cursor: pointer;
+  font-size: 12px; font-weight: 700; color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
+  animation: msgin 0.2s ease both;
+}
+.react-chip.mine {
+  background: rgba(168, 85, 247, 0.28);
+  border-color: var(--neon);
+}
+.msg-react-row {
+  display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 12px;
+}
+.msg-react-row .react-chip {
+  flex: 1; text-align: center; padding: 9px 0;
+  font-size: 17px; background: var(--panel);
+}
+.msg-react-row .react-chip.selected {
+  background: rgba(168, 85, 247, 0.28);
+  border-color: var(--neon);
+}
+
+/* ---------- 📖 аудио-книга ---------- */
+
+.audio-card { text-align: center; }
+.book-ico { font-size: 42px; margin: 6px 0 2px; }
+#book-audio {
+  width: 100%; margin-top: 12px; border-radius: 12px;
+}
+#book-audio.hidden { display: none; }
+
+/* ---------- 🎁 ежедневная награда ---------- */
+
+.gift-card { text-align: center; }
+.gift-ico { font-size: 52px; margin: 8px 0 4px; animation: pop 0.4s ease both; }
+.gift-streak {
+  font-size: 44px; font-weight: 900;
+  background: var(--grad); -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.gift-days { font-size: 13px; color: var(--muted); margin: 2px 0 10px; }
+
+/* ---------- 🔥 чип стрика в шапке каталога ---------- */
+
+.streak-chip {
+  padding: 6px 10px; border-radius: 12px; font-size: 12px; font-weight: 800;
+  color: #ffd8a8; background: rgba(249, 115, 22, 0.15);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  white-space: nowrap;
+}
+.streak-chip.hidden { display: none; }
+
+/* ---------- 📊 профиль ---------- */
+
+.profile-grid {
+  display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin: 10px 0;
+}
+.pf-cell {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; padding: 12px 4px; text-align: center;
+}
+.pf-cell b {
+  display: block; font-size: 18px;
+  background: var(--grad); -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.pf-cell span { font-size: 10.5px; color: var(--muted); }
+.pf-top { margin-top: 6px; }
+.pf-top-in {
+  display: flex; gap: 12px; align-items: center;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; padding: 10px 12px;
+}
+.pf-top-in img { width: 46px; height: 46px; border-radius: 12px; object-fit: cover; }
+.pf-top-in b { display: block; font-size: 14px; }
+.pf-top-in span { font-size: 12px; color: var(--muted); }

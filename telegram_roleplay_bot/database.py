@@ -9,7 +9,10 @@
 - album         — «Альбом» (как в Emochi): фото сцен, сгенерированные в чатах;
 - favorites     — «Сохранённое»: сообщения, отмеченные ⭐ в чате;
 - affinity      — ❤️ близость с героем (очки за живые ходы + уровни);
-- voice_prefs   — 🎙 голос, выбранный пользователем для конкретного героя.
+- voice_prefs   — 🎙 голос, выбранный пользователем для конкретного героя;
+- reactions     — 😍 реакции на сообщения (по одной от пользователя на эмодзи);
+- lore_notes    — 📌 заметки о сюжете, которые пользователь вписывает сам
+                  (всегда попадают в промпт LLM — «режиссёрские указания»).
 
 Все функции асинхронные. Используется одно постоянное соединение —
 aiosqlite сериализует операции внутри себя, поэтому фоновые задачи
@@ -103,6 +106,21 @@ CREATE TABLE IF NOT EXISTS voice_prefs (
     voice TEXT NOT NULL,
     PRIMARY KEY (user_id, character_id)
 );
+
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    emoji TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS lore_notes (
+    user_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, character_id)
+);
 """
 
 
@@ -123,6 +141,18 @@ async def init_db() -> None:
     if "raw_prompt" not in columns:
         await _db.execute(
             "ALTER TABLE characters ADD COLUMN raw_prompt TEXT NOT NULL DEFAULT ''"
+        )
+    # Миграция user_settings для ежедневного стрика (старые БД без колонок).
+    cur = await _db.execute("PRAGMA table_info(user_settings)")
+    us_columns = {row[1] for row in await cur.fetchall()}
+    await cur.close()
+    if "checkin_date" not in us_columns:
+        await _db.execute(
+            "ALTER TABLE user_settings ADD COLUMN checkin_date TEXT NOT NULL DEFAULT ''"
+        )
+    if "checkin_streak" not in us_columns:
+        await _db.execute(
+            "ALTER TABLE user_settings ADD COLUMN checkin_streak INTEGER NOT NULL DEFAULT 0"
         )
     # Привязать стартовым персонажам их обложки (idempotent: только пустые).
     for name, cover_file in SEED_COVERS.items():
@@ -561,3 +591,159 @@ async def set_voice_enabled(user_id: int, enabled: bool) -> None:
         "UPDATE user_settings SET voice_enabled = ? WHERE user_id = ?",
         (1 if enabled else 0, user_id),
     )
+
+
+# ------------------------------------------------------------------ 😍 реакции на сообщения
+
+# Разрешённые эмодзи-реакции (как в мессенджерах).
+REACTION_EMOJI = ["❤️", "🔥", "😂", "😮", "👍", "😢"]
+
+
+async def toggle_reaction(message_id: int, user_id: int, emoji: str) -> dict:
+    """Ставит/снимает реакцию. Возвращает состояние эмодзи на сообщении."""
+    row = await _fetchone(
+        "SELECT emoji FROM reactions WHERE message_id = ? AND user_id = ?",
+        (message_id, user_id),
+    )
+    if row and row["emoji"] == emoji:
+        await _execute(
+            "DELETE FROM reactions WHERE message_id = ? AND user_id = ?",
+            (message_id, user_id),
+        )
+    else:
+        # одна реакция от пользователя на сообщение: заменяем
+        await _execute(
+            "INSERT INTO reactions (message_id, user_id, emoji) VALUES (?, ?, ?)"
+            " ON CONFLICT (message_id, user_id) DO UPDATE SET emoji = excluded.emoji",
+            (message_id, user_id, emoji),
+        )
+    return await get_message_reactions(message_id, user_id)
+
+
+async def get_message_reactions(message_id: int, user_id: int) -> dict:
+    """Счётчики по эмодзи для сообщения + своя реакция ({emoji: n, mine: ...})."""
+    rows = await _fetchall(
+        "SELECT emoji, COUNT(*) AS n FROM reactions WHERE message_id = ?"
+        " GROUP BY emoji ORDER BY n DESC",
+        (message_id,),
+    )
+    mine = await _fetchone(
+        "SELECT emoji FROM reactions WHERE message_id = ? AND user_id = ?",
+        (message_id, user_id),
+    )
+    out = {"counts": {r["emoji"]: r["n"] for r in rows}}
+    if mine:
+        out["mine"] = mine["emoji"]
+    return out
+
+
+async def get_reactions_map(user_id: int, character_id: int) -> dict:
+    """Реакции всех сообщений диалога: {message_id: {'❤️': 2, ...}}."""
+    rows = await _fetchall(
+        "SELECT r.message_id AS mid, r.emoji AS emoji, COUNT(*) AS n"
+        " FROM reactions r JOIN messages m ON m.id = r.message_id"
+        " WHERE m.user_id = ? AND m.character_id = ?"
+        " GROUP BY r.message_id, r.emoji",
+        (user_id, character_id),
+    )
+    out = {}
+    for r in rows:
+        out.setdefault(r["mid"], {})[r["emoji"]] = r["n"]
+    return out
+
+
+# ------------------------------------------------------------------ 📌 заметки о сюжете
+
+async def get_lore(user_id: int, character_id: int) -> str:
+    row = await _fetchone(
+        "SELECT text FROM lore_notes WHERE user_id = ? AND character_id = ?",
+        (user_id, character_id),
+    )
+    return row["text"] if row else ""
+
+
+async def set_lore(user_id: int, character_id: int, text: str) -> None:
+    await _execute(
+        "INSERT INTO lore_notes (user_id, character_id, text) VALUES (?, ?, ?)"
+        " ON CONFLICT (user_id, character_id)"
+        " DO UPDATE SET text = excluded.text, updated_at = datetime('now')",
+        (user_id, character_id, text[:2000]),
+    )
+
+
+# ------------------------------------------------------------------ 🎁 ежедневный стрик
+
+async def daily_checkin(user_id: int):
+    """Отметка посещения раз в день: возвращает (streak, новый_ли_сегодня).
+    Пропуск одного дня сбрасывает стрик на 1 (но не обнуляет совсем)."""
+    from datetime import date, timedelta
+
+    settings = await get_settings(user_id)
+    today = date.today().isoformat()
+    if settings["checkin_date"] == today:
+        return settings["checkin_streak"], False
+    streak = 1
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    if settings["checkin_date"] == yesterday:
+        streak = settings["checkin_streak"] + 1
+    await _execute(
+        "UPDATE user_settings SET checkin_date = ?, checkin_streak = ?"
+        " WHERE user_id = ?",
+        (today, streak, user_id),
+    )
+    return streak, True
+
+
+# ------------------------------------------------------------------ 📊 профиль пользователя
+
+async def get_profile(user_id: int) -> dict:
+    """Общая статистика: сообщения, герои, дни в игре, любимый герой."""
+    total = await _fetchone(
+        "SELECT COUNT(*) AS n FROM messages WHERE user_id = ?", (user_id,)
+    )
+    chars = await _fetchone(
+        "SELECT COUNT(DISTINCT character_id) AS n FROM messages WHERE user_id = ?",
+        (user_id,),
+    )
+    first = await _fetchone(
+        "SELECT MIN(created_at) AS d FROM messages WHERE user_id = ?", (user_id,)
+    )
+    top = await _fetchone(
+        "SELECT c.name AS name, c.cover AS cover, COUNT(*) AS n FROM messages m"
+        " JOIN characters c ON c.id = m.character_id WHERE m.user_id = ?"
+        " GROUP BY m.character_id ORDER BY n DESC LIMIT 1",
+        (user_id,),
+    )
+    aff_sum = await _fetchone(
+        "SELECT COALESCE(SUM(points), 0) AS p FROM affinity WHERE user_id = ?",
+        (user_id,),
+    )
+    photos = await _fetchone(
+        "SELECT COUNT(*) AS n FROM album WHERE user_id = ?", (user_id,)
+    )
+    saved = await _fetchone(
+        "SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?", (user_id,)
+    )
+    settings = await get_settings(user_id)
+    # «Дней в игре»: полных дней с первого сообщения + 1 (сегодня включительно).
+    days = 0
+    if first and first["d"]:
+        from datetime import date
+        try:
+            y, m, d = map(int, first["d"][:10].split("-"))
+            days = (date.today() - date(y, m, d)).days + 1
+        except (ValueError, TypeError):
+            days = 1
+    return {
+        "messages": total["n"] if total else 0,
+        "chars": chars["n"] if chars else 0,
+        "days": days,
+        "top_char": (
+            {"name": top["name"], "cover": top["cover"], "n": top["n"]}
+            if top else None
+        ),
+        "affinity_total": aff_sum["p"] if aff_sum else 0,
+        "photos": photos["n"] if photos else 0,
+        "saved": saved["n"] if saved else 0,
+        "streak": settings["checkin_streak"],
+    }

@@ -18,6 +18,12 @@
   POST /api/twist       {character_id}         — 🎲 сюжетный поворот («режиссёр»)
   POST /api/image       {character_id}  → URL картины сцены (Pollinations)
   POST /api/voice       {character_id}  → audio/mpeg (edge-tts + запасной Google)
+  GET  /api/voice_book?character_id=N   → 📖 аудио-книга: весь диалог одним mp3
+                                           (герой — своим голосом, автор — «male»)
+  POST /api/react       {message_id, emoji}  — 😍 реакция на сообщение (toggle)
+  GET/POST /api/lore    📌 заметки о сюжете (всегда в промпте LLM)
+  POST /api/checkin     🎁 ежедневная отметка (стрик)
+  GET  /api/profile     📊 статистика профиля
   GET  /api/album                              — «Альбом» (фото сцен из чатов)
   DELETE /api/album?id=N                       — убрать фото из альбома
   GET/POST /api/favorite / DELETE?id=N         — «Сохранённое» (⭐ сообщения)
@@ -45,6 +51,7 @@ from aiohttp import web
 
 import config
 import database as db
+import seed_data
 import services
 from webauth import validate_init_data
 
@@ -237,8 +244,10 @@ async def api_history(request: web.Request) -> web.Response:
     if character["is_custom"] and character["created_by"] not in (user_id, None):
         return json_error(403, "Это не твой герой")
     rows = await db.get_recent_messages(user_id, character_id, 100)
+    reactions = await db.get_reactions_map(user_id, character_id)
     return web.json_response({
-        "messages": [{"id": m["id"], "role": m["role"], "content": m["content"]}
+        "messages": [{"id": m["id"], "role": m["role"], "content": m["content"],
+                      "reactions": reactions.get(m["id"], {})}
                      for m in rows],
         "summary": await db.get_summary(user_id, character_id),
         "model": (await db.get_settings(user_id))["model"] or config.LLM_MODEL,
@@ -556,6 +565,95 @@ async def api_voice(request: web.Request) -> web.Response:
     return web.Response(body=audio, content_type="audio/mpeg")
 
 
+async def api_voice_book(request: web.Request) -> web.Response:
+    """📖 Аудио-книга: весь диалог одним mp3. Реплики героя — его голосом,
+    реплики пользователя — голосом автора («male»), сцены — рассказчиком."""
+    user_id = request["user"]["user_id"]
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    character = await db.get_character(character_id) if character_id else None
+    if not character:
+        return json_error(404, "Персонаж не найден")
+    if character["is_custom"] and character["created_by"] not in (user_id, None):
+        return json_error(403, "Это не твой герой")
+    voice = await db.get_voice_pref(user_id, character["id"]) or character["voice"]
+    user_voice = request.query.get("user_voice") or None
+    try:
+        audio = await services.synthesize_book(user_id, character, user_voice)
+    except ValueError as exc:
+        return json_error(422, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Ошибка сборки аудио-книги: %s", exc)
+        return json_error(
+            502,
+            "Не удалось собрать аудио-книгу: сервисы синтеза не ответили. "
+            "Попробуй ещё раз через минуту.",
+        )
+    return web.Response(body=audio, content_type="audio/mpeg")
+
+
+async def api_react(request: web.Request) -> web.Response:
+    """😍 Реакция на сообщение (toggle). Тело: {message_id, emoji}."""
+    user_id = request["user"]["user_id"]
+    data = await read_json(request)
+    try:
+        message_id = int(data.get("message_id") or 0)
+    except (TypeError, ValueError):
+        return json_error(400, "Некорректный message_id")
+    emoji = (data.get("emoji") or "").strip()
+    if not message_id:
+        return json_error(400, "Некорректный message_id")
+    if emoji not in db.REACTION_EMOJI:
+        return json_error(400, "Неизвестная реакция")
+    message = await db.get_message_by_id(message_id)
+    if not message or message["user_id"] != user_id:
+        return json_error(404, "Сообщение не найдено")
+    state = await db.toggle_reaction(message_id, user_id, emoji)
+    return web.json_response({"ok": True, "message_id": message_id, **state})
+
+
+async def api_lore(request: web.Request) -> web.Response:
+    """📌 Заметки о сюжете: GET ?character_id=N / POST {character_id, text}.
+    Текст всегда попадает в системный промпт как канон истории."""
+    user_id = request["user"]["user_id"]
+    if request.method == "POST":
+        data = await read_json(request)
+        try:
+            character_id = int(data.get("character_id") or 0)
+        except (TypeError, ValueError):
+            return json_error(400, "Некорректный character_id")
+        text = (data.get("text") or "").strip()
+        if not character_id:
+            return json_error(400, "Некорректный character_id")
+        character = await db.get_character(character_id)
+        if not character:
+            return json_error(404, "Персонаж не найден")
+        if character["is_custom"] and character["created_by"] not in (user_id, None):
+            return json_error(403, "Это не твой герой")
+        await db.set_lore(user_id, character_id, text)
+        return web.json_response({"ok": True, "text": text[:2000]})
+    try:
+        character_id = int(request.query.get("character_id", 0))
+    except ValueError:
+        return json_error(400, "Некорректный character_id")
+    return web.json_response({"text": await db.get_lore(user_id, character_id)})
+
+
+async def api_checkin(request: web.Request) -> web.Response:
+    """🎁 Ежедневная отметка: раз в день продлевает стрик."""
+    user_id = request["user"]["user_id"]
+    streak, is_new = await db.daily_checkin(user_id)
+    return web.json_response({"streak": streak, "new": is_new})
+
+
+async def api_profile(request: web.Request) -> web.Response:
+    """📊 Профиль: сообщения, герои, дни в игре, любимый герой, стрик."""
+    user_id = request["user"]["user_id"]
+    return web.json_response(await db.get_profile(user_id))
+
+
 async def api_reset(request: web.Request) -> web.Response:
     user_id = request["user"]["user_id"]
     character, _ = await load_character(request)
@@ -772,6 +870,12 @@ def create_app() -> web.Application:
     app.router.add_post("/api/twist", api_twist)
     app.router.add_post("/api/image", api_image)
     app.router.add_post("/api/voice", api_voice)
+    app.router.add_get("/api/voice_book", api_voice_book)
+    app.router.add_post("/api/react", api_react)
+    app.router.add_get("/api/lore", api_lore)
+    app.router.add_post("/api/lore", api_lore)
+    app.router.add_post("/api/checkin", api_checkin)
+    app.router.add_get("/api/profile", api_profile)
     app.router.add_post("/api/reset", api_reset)
     app.router.add_post("/api/new_character", api_new_character)
     app.router.add_post("/api/cover", api_cover)
